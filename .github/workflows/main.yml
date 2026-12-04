@@ -16,7 +16,7 @@ jobs:
           kernel-branch: daisy-4.19
           config: vendor/daisy_defconfig
           arch: arm64
-          aosp-gcc: false
+          aosp-gcc: true
           aosp-clang: true
           android-version: 12
           aosp-clang-version: r547379
