@@ -1,23 +1,23 @@
-name: CI
+name: Build Kernel Daisy
 
 on:
   workflow_dispatch:
 
 jobs:
   build-kernel:
-    name: Build Kernel
+    name: Build Kernel Daisy
     runs-on: ubuntu-latest
 
     steps:
-      - name: Build
+      - name: Build Kernel
         uses: dabao1955/kernel_build_action@main
         with:
-          kernel-url: https://github.com/bib56717-eng/android_kernel_mediatek_mt6761-62-4.9
-          kernel-branch: master
-          config: blackview_defconfig
+          kernel-url: https://github.com/fruzz3/android_kernel_xiaomi_msm8953
+          kernel-branch: daisy-4.19
+          config: vendor/daisy_defconfig
           arch: arm64
-          aosp-gcc: true
+          aosp-gcc: false
           aosp-clang: true
           android-version: 12
-          aosp-clang-version: r383902
+          aosp-clang-version: r547379
           anykernel3: true
