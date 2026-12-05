@@ -12,9 +12,9 @@ jobs:
       - name: Build Kernel
         uses: dabao1955/kernel_build_action@main
         with:
-          kernel-url: https://github.com/fruzz3/android_kernel_xiaomi_msm8953
-          kernel-branch: daisy-4.19
-          config: vendor/daisy_defconfig
+          kernel-url: https://github.com/WolfAURman/android_kernel_xiaomi_daisy
+          kernel-branch: 12.1
+          config: Sleepy_defconfig
           arch: arm64
           aosp-gcc: true
           aosp-clang: true
