@@ -12,7 +12,7 @@ jobs:
       - name: Build Kernel
         uses: dabao1955/kernel_build_action@main
         with:
-          kernel-url: https://github.com/WolfAURman/android_kernel_xiaomi_daisy
+          kernel-url: https://github.com/bib56717-eng/android_kernel_xiaomi_daisy
           kernel-branch: 12.1
           config: sleepy_defconfig
           arch: arm64
