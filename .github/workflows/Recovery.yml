@@ -1,0 +1,194 @@
+
+name: OrangeFox Recovery - Blackview A80 Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      orangefox_branch:
+        description: "OrangeFox manifest branch"
+        required: true
+        default: "fox_12.1"
+      build_jobs:
+        description: "Number of build jobs"
+        required: true
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build OrangeFox A80 Pro
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+        with:
+          path: device/blackview/a80pro
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git-core gnupg flex bison build-essential \
+            zip curl zlib1g-dev gcc-multilib g++-multilib \
+            libc6-dev-i386 libncurses5-dev lib32ncurses5-dev \
+            x11proto-core-dev libx11-dev lib32z1-dev \
+            libgl1-mesa-dev libxml2-utils xsltproc \
+            unzip fontconfig python3 python-is-python3 \
+            rsync bc ccache libssl-dev libelf-dev \
+            lz4 squashfs-tools imagemagick \
+            liblz4-tool libncurses-dev
+
+      - name: Install repo
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize OrangeFox
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/orangefox"
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          repo init \
+            -u https://gitlab.com/OrangeFox/Manifest.git \
+            -b "${{ inputs.orangefox_branch }}" \
+            --depth=1
+
+      - name: Sync OrangeFox sources
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          repo sync -c \
+            --force-sync \
+            --no-clone-bundle \
+            --no-tags \
+            -j2
+
+      - name: Prepare device tree
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          test -f device/blackview/a80pro/BoardConfig.mk
+          test -f device/blackview/a80pro/twrp_a80pro.mk
+
+          echo "Device tree found"
+
+          # Adapt TWRP product to OrangeFox
+          cd device/blackview/a80pro
+
+          sed -i \
+            's|vendor/twrp/config/common.mk|vendor/fox/config/common.mk|' \
+            twrp_a80pro.mk
+
+          sed -i \
+            's|PRODUCT_NAME := twrp_a80pro|PRODUCT_NAME := fox_a80pro|' \
+            twrp_a80pro.mk
+
+          sed -i \
+            's|twrp_a80pro.mk|fox_a80pro.mk|' \
+            AndroidProducts.mk
+
+          sed -i \
+            's|twrp_a80pro-eng|fox_a80pro-eng|' \
+            AndroidProducts.mk
+
+          mv twrp_a80pro.mk fox_a80pro.mk
+
+          # Add OrangeFox board configuration
+          if ! grep -q 'BoardConfigFox.mk' BoardConfig.mk; then
+            echo '' >> BoardConfig.mk
+            echo '# OrangeFox configuration' >> BoardConfig.mk
+            echo 'include vendor/fox/config/BoardConfigFox.mk' >> BoardConfig.mk
+          fi
+
+          echo "Device tree prepared"
+
+      - name: Check prebuilt files
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox/device/blackview/a80pro"
+
+          for file in \
+            prebuilt/KernelImage \
+            prebuilt/KernelDTB \
+            prebuilt/DTBO
+          do
+            if [ ! -f "$file" ]; then
+              echo "Missing required file: $file"
+              exit 1
+            fi
+          done
+
+          echo "Kernel, DTB and DTBO found"
+
+      - name: Setup build environment
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          export USE_CCACHE=1
+          export CCACHE_DIR="$HOME/.ccache"
+
+          ccache -M 5G
+
+          source build/envsetup.sh
+
+          lunch fox_a80pro-eng
+
+      - name: Build recovery
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          source build/envsetup.sh
+          lunch fox_a80pro-eng
+
+          mka recoveryimage -j${{ inputs.build_jobs }} \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Collect recovery image
+        if: success()
+        run: |
+          cd "$GITHUB_WORKSPACE/orangefox"
+
+          find out/target/product/a80pro \
+            -maxdepth 1 \
+            -type f \
+            \( -name 'recovery.img' -o -name '*recovery*.zip' \) \
+            -print
+
+          test -f out/target/product/a80pro/recovery.img
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+
+          cp out/target/product/a80pro/recovery.img \
+            "$GITHUB_WORKSPACE/output/OrangeFox-A80Pro.img"
+
+          cd "$GITHUB_WORKSPACE/output"
+
+          sha256sum OrangeFox-A80Pro.img > SHA256SUMS.txt
+
+      - name: Upload OrangeFox recovery
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-A80Pro
+          path: |
+            output/OrangeFox-A80Pro.img
+            output/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-Build-Log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+          
