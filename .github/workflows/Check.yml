@@ -24,14 +24,14 @@ jobs:
       - name: Unpack boot.img.gz and extract kernel binary
         run: |
           gunzip -c boot.img.gz > boot.img
-          python3 -c '
+          python3 - << 'EOF'
           import zlib
           data = open("boot.img", "rb").read()
-          pos = 0
-          idx = 0
+          pos, idx = 0, 0
           while True:
               pos = data.find(b"\x1f\x8b\x08", pos)
-              if pos == -1: break
+              if pos == -1:
+                  break
               try:
                   dec = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[pos:])
                   if len(dec) > 5000000:
@@ -41,30 +41,51 @@ jobs:
               except Exception:
                   pass
               pos += 1
-          '
+          EOF
 
-      - name: Disassemble stock kernel functions and zram.ko
+      - name: Extract exact struct offsets from stock kernel & zram.ko
         run: |
-          OBJDUMP="aarch64-linux-gnu-objdump -D -b binary -m aarch64 --adjust-vma=0xffffff8008080000"
+          python3 - << 'EOF'
+          import subprocess, re, os
 
-          echo "=== 1. STOCK: device_add_disk (full start to +0x1a0) ==="
-          # PC crashed at 0xffffff80083c840c (+0xb0), so function starts at 0xffffff80083c835c
-          $OBJDUMP --start-address=0xffffff80083c835c --stop-address=0xffffff80083c8500 kernel_0.bin
+          OBJDUMP = [
+              "aarch64-linux-gnu-objdump", "-D", "-b", "binary",
+              "-m", "aarch64", "--adjust-vma=0xffffff8008080000"
+          ]
 
-          echo "=== 2. STOCK: bdi_register_owner (0xffffff80081f40e8) ==="
-          $OBJDUMP --start-address=0xffffff80081f40e8 --stop-address=0xffffff80081f4160 kernel_0.bin
+          def dump_range(start, stop):
+              return subprocess.check_output(
+                  OBJDUMP + [f"--start-address={start}", f"--stop-address={stop}", "kernel_0.bin"]
+              ).decode("utf-8", errors="ignore")
 
-          echo "=== 3. STOCK: Around __alloc_disk_node & blk_alloc_queue (to see struct sizes) ==="
-          # Searching callers or nearby block layer functions around 0x083b0000 - 0x083d0000
-          $OBJDUMP --start-address=0xffffff80083c7e00 --stop-address=0xffffff80083c835c kernel_0.bin
+          print("=== 1. STOCK: device_add_disk (0xffffff80083c835c .. +0x160) ===")
+          asm_add_disk = dump_range("0xffffff80083c835c", "0xffffff80083c84bc")
+          for line in asm_add_disk.splitlines():
+              if re.search(r"\b(ldr|str|stp|ldp|add|orr|bl)\b", line):
+                  print(line)
 
-          echo "=== 4. STOCK: blk_queue_* functions (around 0x083b4000 - 0x083b7000) ==="
-          $OBJDUMP --start-address=0xffffff80083b5000 --stop-address=0xffffff80083b6800 kernel_0.bin
+          print("\n=== 2. STOCK: __alloc_disk_node (struct gendisk alloc size & init offsets) ===")
+          asm_alloc = dump_range("0xffffff80083c7f80", "0xffffff80083c8180")
+          for line in asm_alloc.splitlines():
+              if re.search(r"\b(mov|str|stp|add|bl)\b", line):
+                  print(line)
 
-          if [ -f "zram.ko" ]; then
-            echo "=== 5. COMPILED zram.ko: zram_add (full) ==="
-            aarch64-linux-gnu-objdump -d zram.ko | grep -A 130 "<zram_add>:"
+          print("\n=== 3. STOCK: blk_queue_* (request_queue offsets around 0xffffff80083b5200..0x83b5900) ===")
+          asm_blk = dump_range("0xffffff80083b5200", "0xffffff80083b5900")
+          for line in asm_blk.splitlines():
+              if re.search(r"\b(ldr|str|stp|ret)\b", line):
+                  print(line)
 
-            echo "=== 6. COMPILED zram.ko: zram_make_request (bio & private_data offsets) ==="
-            aarch64-linux-gnu-objdump -d zram.ko | grep -A 70 "<zram_make_request>:"
-          fi
+          if os.path.exists("zram.ko"):
+              print("\n=== 4. COMPILED zram.ko: zram_add & zram_make_request (offsets only) ===")
+              ko_asm = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "zram.ko"]).decode("utf-8", errors="ignore")
+              for fn in ("zram_add", "zram_make_request"):
+                  m = re.search(rf"<{fn}>:.*?(?=\n\n|\Z)", ko_asm, re.S)
+                  if m:
+                      print(f"--- <{fn}> ---")
+                      for line in m.group(0).splitlines():
+                          if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
+                              print(line)
+          else:
+              print("\nNOTE: zram.ko not found in repo root (optional).")
+          EOF
