@@ -63,7 +63,8 @@ jobs:
           cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
-          make $MAKE_ARGS modules_prepare
+          make $MAKE_ARGS scripts
+          make $MAKE_ARGS prepare
           make $MAKE_ARGS M=crypto lzo.ko
           make $MAKE_ARGS M=drivers/block/zram modules
 
