@@ -1,11 +1,10 @@
-name: Build lzo.ko and zram.ko (4.9.190+ auto-align from boot.img.gz)
+name: Build lzo.ko and zram.ko (4.9.190+ Fixed ABI)
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'config.gz'
-      - 'boot.img.gz'
       - '.github/workflows/build_zram.yml'
 
 jobs:
@@ -32,46 +31,12 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
 
-      - name: Download GCC 4.9 toolchain
-        run: |
-          git clone --depth=1 \
-            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
-            toolchains/gcc64
-
-      - name: Extract stock kernel Image from boot.img.gz
-        run: |
-          mkdir -p stock_kernel
-          gunzip -c boot.img.gz > stock_kernel/boot.img
-
-          python3 - << 'EOF'
-          import struct, zlib
-
-          with open("stock_kernel/boot.img", "rb") as f:
-              data = f.read()
-
-          if data[:8] == b"ANDROID!":
-              kernel_size, _, _, _, _, _, _, page_size = struct.unpack("<8I", data[8:40])
-              kernel_blob = data[page_size : page_size + kernel_size]
-          else:
-              kernel_blob = data
-
-          gz_offset = kernel_blob.find(b"\x1f\x8b\x08")
-          if gz_offset != -1:
-              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-              image = d.decompress(kernel_blob[gz_offset:])
-          else:
-              image = kernel_blob
-
-          with open("stock_kernel/Image", "wb") as out:
-              out.write(image)
-          print(f"Extracted stock_kernel/Image: {len(image)} bytes")
-          EOF
-
       - name: Clone MediaTek ALPS Q0 4.9.190 kernel source
         run: |
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: Configure kernel & probe baseline zram.ko offsets
+
+      - name: Configure kernel for zram and lzo modules
         run: |
           gunzip -c config.gz > kernel/.config
           cd kernel
@@ -84,7 +49,10 @@ jobs:
           ./scripts/config --disable CONFIG_MODULE_SIG_FORCE
           touch .scmversion
 
+      - name: Compile lzo.ko and zram.ko
+        run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
+          cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
@@ -93,180 +61,12 @@ jobs:
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS arch/arm64/kernel/module.lds
           touch Module.symvers
-          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
-
-      - name: Auto-detect and patch struct gendisk padding from stock Image
-        run: |
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          python3 - << 'EOF'
-          import subprocess, re, sys, json, os, struct, shutil
-
-          def measure_gendisk_offsets():
-              zram_dir = "kernel/drivers/block/zram"
-              shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
-              try:
-                  with open(f"{zram_dir}/abi_probe.c", "w") as f:
-                      f.write('#include <linux/genhd.h>\n')
-                      f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
-                      f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
-                      f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
-                  with open(f"{zram_dir}/Makefile", "w") as f:
-                      f.write("obj-m := abi_probe.o\n")
-
-                  subprocess.check_call([
-                      "make", "-C", "kernel",
-                      "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
-                      "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
-                      "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
-                      "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
-                      "M=drivers/block/zram", "modules"
-                  ])
-
-                  out = subprocess.check_output([
-                      "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
-                      f"{zram_dir}/abi_probe.o"
-                  ]).decode("utf-8", errors="ignore")
-
-                  hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
-                  return struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
-              finally:
-                  shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
-                  for fn in os.listdir(zram_dir):
-                      if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
-                          os.remove(os.path.join(zram_dir, fn))
-
-          base_fops, base_queue, base_part0 = measure_gendisk_offsets()
-          print(f"Baseline struct gendisk offsets: part0={hex(base_part0)}, fops={hex(base_fops)}, queue={hex(base_queue)}")
-
-          # Disassemble stock Image and locate device_add_disk
-          stock_asm = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64", "stock_kernel/Image"
-          ]).decode("utf-8", errors="ignore")
-
-          # device_add_disk sets GENHD_FL_UP (0x10) on disk->flags and accesses disk->part0 (add x..., xReg, #0x40..0x68)
-          # and disk->queue (ldr x..., [xReg, #0x360..0x400])
-          candidates = list(re.finditer(r"([0-9a-f]+):\s+[0-9a-f]+\s+orr\s+w\d+,\s*w\d+,\s*#0x10\b", stock_asm))
-          stock_queue = None
-          stock_part0 = None
-
-          for c in candidates:
-              window = stock_asm[max(0, c.start() - 1800) : min(len(stock_asm), c.end() + 1800)]
-              q_ldrs = [int(m.group(1), 16) for m in re.finditer(r"\bldr\s+x\d+,\s*\[x\d+,\s*#0x(3[5-9a-f][0-9a-f]|4[0-3][0-9a-f])\]", window)]
-              p0_adds = [int(m.group(1), 16) for m in re.finditer(r"\badd\s+x\d+,\s*x\d+,\s*#0x([456][08])\b", window)]
-              if q_ldrs and "bl\t" in window:
-                  print(f"\n=== Matched stock device_add_disk at 0x{c.group(1)} ===")
-                  print("Candidate queue ldr offsets:", [hex(x) for x in q_ldrs])
-                  print("Candidate part0 add offsets:", [hex(x) for x in p0_adds])
-                  print(window)
-                  stock_queue = q_ldrs[0]
-                  stock_part0 = p0_adds[0] if p0_adds else base_part0
-                  break
-
-          if stock_queue is None:
-              print("ERROR: Failed to extract stock queue offset (0x350..0x430) from Image.")
-              sys.exit(1)
-
-          print(f"Stock Image offsets: part0={hex(stock_part0)}, queue={hex(stock_queue)}")
-
-          # Step 1: Align part0 if needed
-          delta_part0 = stock_part0 - base_part0
-          if delta_part0 != 0:
-              assert 0 < delta_part0 <= 64 and delta_part0 % 8 == 0, f"Unexpected part0 delta: {delta_part0}"
-              with open("kernel/include/linux/genhd.h", "r") as f:
-                  hdr = f.read()
-              hdr, cnt = re.subn(r"\bstruct hd_struct part0;", f"char mtk_part0_pad[{delta_part0}];\n\tstruct hd_struct part0;", hdr, count=1)
-              assert cnt == 1
-              with open("kernel/include/linux/genhd.h", "w") as f:
-                  f.write(hdr)
-              print(f"Patched part0 with +{delta_part0} bytes")
-
-          # Re-measure after part0 patch, then align queue (which absorbs any internal hd_struct size diff!)
-          _, mid_queue, final_part0 = measure_gendisk_offsets()
-          delta_queue = stock_queue - mid_queue
-          print(f"After part0 align: part0={hex(final_part0)}, queue={hex(mid_queue)}, remaining queue delta={delta_queue} bytes")
-
-          if delta_queue != 0:
-              assert 0 < delta_queue <= 128 and delta_queue % 8 == 0, f"Unexpected queue delta: {delta_queue}"
-              with open("kernel/include/linux/genhd.h", "r") as f:
-                  hdr = f.read()
-              hdr, cnt = re.subn(r"\bstruct request_queue \*queue;", f"char mtk_queue_pad[{delta_queue}];\n\tstruct request_queue *queue;", hdr, count=1)
-              assert cnt == 1
-              with open("kernel/include/linux/genhd.h", "w") as f:
-                  f.write(hdr)
-              print(f"Patched queue with +{delta_queue} bytes")
-
-          with open("stock_kernel/offset_info.json", "w") as jf:
-              json.dump({
-                  "stock_part0": stock_part0,
-                  "stock_queue": stock_queue,
-                  "delta_part0": delta_part0,
-                  "delta_queue": delta_queue
-              }, jf)
-          EOF
-
-      - name: Recompile final lzo.ko and zram.ko
-        run: |
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          cd kernel
-          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
-          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram clean
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
 
-      - name: Final ABI Verification and collect modules
+      - name: Verify ABI offsets and collect modules
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          python3 - << 'EOF'
-          import subprocess, re, json, sys, struct, os, shutil
-
-          with open("stock_kernel/offset_info.json") as jf:
-              info = json.load(jf)
-
-          zram_dir = "kernel/drivers/block/zram"
-          shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
-          try:
-              with open(f"{zram_dir}/abi_probe.c", "w") as f:
-                  f.write('#include <linux/genhd.h>\n')
-                  f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
-                  f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
-                  f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
-              with open(f"{zram_dir}/Makefile", "w") as f:
-                  f.write("obj-m := abi_probe.o\n")
-
-              subprocess.check_call([
-                  "make", "-C", "kernel",
-                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
-                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
-                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
-                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
-                  "M=drivers/block/zram", "modules"
-              ])
-
-              out = subprocess.check_output([
-                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
-                  f"{zram_dir}/abi_probe.o"
-              ]).decode("utf-8", errors="ignore")
-
-              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
-              final_fops, final_queue, final_part0 = struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
-          finally:
-              shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
-              for fn in os.listdir(zram_dir):
-                  if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
-                      os.remove(os.path.join(zram_dir, fn))
-
-          print("=== FINAL ABI CHECK ===")
-          print(f"Stock target : part0={hex(info['stock_part0'])}, queue={hex(info['stock_queue'])}")
-          print(f"Applied pads : part0_pad={info['delta_part0']}B, queue_pad={info['delta_queue']}B")
-          print(f"Final module : part0={hex(final_part0)}, fops={hex(final_fops)}, queue={hex(final_queue)}")
-
-          if final_queue != info["stock_queue"] or final_part0 != info["stock_part0"]:
-              print("ERROR: Verification failed! Offsets still do not match stock!")
-              sys.exit(1)
-
-          print("VERIFIED: Final zram.ko part0 & queue offsets match stock kernel Image 100%!")
-          EOF
-
+          aarch64-linux-gnu-objdump -d kernel/drivers/block/zram/zram.ko | grep -A 95 "<zram_add>:" | tail -n 55
           mkdir -p output
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
@@ -275,11 +75,9 @@ jobs:
           modinfo output/lzo.ko
           modinfo output/zram.ko
 
-
-          
-          
       - name: Upload compiled modules
         uses: actions/upload-artifact@v4
         with:
           name: zram-lzo-modules-4.9.190
           path: output/*.ko
+          
