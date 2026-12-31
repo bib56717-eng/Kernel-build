@@ -98,38 +98,44 @@ jobs:
       - name: Auto-detect and patch struct gendisk padding from stock Image
         run: |
           python3 - << 'EOF'
-          import subprocess, re, sys, json
+          import subprocess, re, sys, json, os
 
-          def get_ko_ptr_offsets(ko_path):
-              ko_asm = subprocess.check_output([
-                  "aarch64-linux-gnu-objdump", "-d", ko_path
+          def measure_gendisk_queue_offset():
+              # Compile a 5-line C probe using exact kernel headers & flags to get true offsetof()
+              probe_c = "kernel/drivers/block/zram/abi_probe.c"
+              with open(probe_c, "w") as f:
+                  f.write('#include <linux/genhd.h>\n')
+                  f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
+                  f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
+                  f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+
+              subprocess.check_call([
+                  "make", "-C", "kernel",
+                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
+                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
+                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
+                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
+                  "M=drivers/block/zram", "obj-m=abi_probe.o", "abi_probe.o"
+              ])
+
+              out = subprocess.check_output([
+                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
+                  "kernel/drivers/block/zram/abi_probe.o"
               ]).decode("utf-8", errors="ignore")
 
-              m = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
-              target_asm = m.group(0) if m else ko_asm
+              # Parse 3 little-endian 64-bit integers from .rodata
+              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
+              raw = bytes.fromhex(hex_bytes)
+              import struct
+              fops_off, queue_off, part0_off = struct.unpack("<3Q", raw[:24])
+              os.remove(probe_c)
+              os.remove("kernel/drivers/block/zram/abi_probe.o")
+              return fops_off, queue_off, part0_off
 
-              stores = []
-              for line in target_asm.splitlines():
-                  m_str = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
-                  if m_str:
-                      stores.append(int(m_str.group(1), 16))
-                  m_stp = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
-                  if m_stp:
-                      off = int(m_stp.group(1), 16)
-                      stores.extend([off, off + 8])
+          fops_off, base_queue, part0_off = measure_gendisk_queue_offset()
+          print(f"Kernel header struct gendisk offsets: fops={hex(fops_off)}, queue={hex(base_queue)}, part0={hex(part0_off)}")
 
-              return sorted(set(o for o in stores if 0x38 <= o <= 0x80))
-
-          ptrs = get_ko_ptr_offsets("kernel/drivers/block/zram/zram.ko")
-          print("Detected 64-bit pointer offsets in baseline zram.ko:", [hex(x) for x in ptrs])
-
-          if not ptrs:
-              print("ERROR: Could not find any gendisk pointer stores in baseline zram.ko")
-              sys.exit(1)
-
-          base_queue = 0x48 if 0x48 in ptrs else (ptrs[1] if len(ptrs) >= 2 else ptrs[0])
-          print("Baseline zram.ko queue offset:", hex(base_queue))
-
+          # Disassemble stock Image and locate device_add_disk
           stock_asm = subprocess.check_output([
               "aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64", "stock_kernel/Image"
           ]).decode("utf-8", errors="ignore")
@@ -190,7 +196,7 @@ jobs:
       - name: Final ABI Verification and collect modules
         run: |
           python3 - << 'EOF'
-          import subprocess, re, json, sys
+          import subprocess, re, json, sys, struct, os
 
           with open("stock_kernel/offset_info.json") as jf:
               info = json.load(jf)
@@ -198,31 +204,39 @@ jobs:
           stock_queue = info["stock_queue"]
           delta = info["delta"]
 
-          ko_asm = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-d", "kernel/drivers/block/zram/zram.ko"
+          probe_c = "kernel/drivers/block/zram/abi_probe.c"
+          with open(probe_c, "w") as f:
+              f.write('#include <linux/genhd.h>\n')
+              f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
+              f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
+              f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+
+          subprocess.check_call([
+              "make", "-C", "kernel",
+              "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
+              "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
+              "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
+              "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
+              "M=drivers/block/zram", "obj-m=abi_probe.o", "abi_probe.o"
+          ])
+
+          out = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
+              "kernel/drivers/block/zram/abi_probe.o"
           ]).decode("utf-8", errors="ignore")
 
-          m = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
-          target_asm = m.group(0) if m else ko_asm
+          hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
+          fops_off, final_queue, part0_off = struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
+          os.remove(probe_c)
+          os.remove("kernel/drivers/block/zram/abi_probe.o")
 
-          stores = []
-          for line in target_asm.splitlines():
-              m_str = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
-              if m_str:
-                  stores.append(int(m_str.group(1), 16))
-              m_stp = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
-              if m_stp:
-                  off = int(m_stp.group(1), 16)
-                  stores.extend([off, off + 8])
-
-          final_ptrs = sorted(set(o for o in stores if 0x38 <= o <= 0x80))
           print("=== FINAL ABI CHECK ===")
           print(f"Target stock queue offset : {hex(stock_queue)}")
           print(f"Applied padding delta     : {delta} bytes")
-          print(f"Final zram.ko ptr offsets : {[hex(x) for x in final_ptrs]}")
+          print(f"Final kernel headers      : fops={hex(fops_off)}, queue={hex(final_queue)}, part0={hex(part0_off)}")
 
-          if stock_queue not in final_ptrs:
-              print(f"ERROR: Verification failed! {hex(stock_queue)} not found in final zram.ko!")
+          if final_queue != stock_queue:
+              print(f"ERROR: Verification failed! Final queue offset {hex(final_queue)} != stock {hex(stock_queue)}")
               sys.exit(1)
 
           print("VERIFIED: Final zram.ko queue offset matches stock kernel Image 100%!")
@@ -235,7 +249,7 @@ jobs:
           readelf -S output/zram.ko | grep plt || true
           modinfo output/lzo.ko
           modinfo output/zram.ko
-
+          
       - name: Upload compiled modules
         uses: actions/upload-artifact@v4
         with:
