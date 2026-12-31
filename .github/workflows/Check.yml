@@ -1,0 +1,61 @@
+name: Check Stock Kernel Struct Offsets
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'boot.img.gz'
+      - '.github/workflows/check_offsets.yml'
+
+jobs:
+  inspect-kernel:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install binutils-aarch64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu python3 gzip
+
+      - name: Unpack boot.img.gz and extract kernel binary
+        run: |
+          gunzip -c boot.img.gz > boot.img
+          python3 -c '
+          import zlib
+          data = open("boot.img", "rb").read()
+          pos = 0
+          idx = 0
+          while True:
+              pos = data.find(b"\x1f\x8b\x08", pos)
+              if pos == -1: break
+              try:
+                  dec = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[pos:])
+                  if len(dec) > 5000000:
+                      open(f"kernel_{idx}.bin", "wb").write(dec)
+                      print(f"Extracted kernel_{idx}.bin ({len(dec)} bytes)")
+                      idx += 1
+              except Exception:
+                  pass
+              pos += 1
+          '
+          ls -lh kernel_*.bin
+
+      - name: Disassemble device_add_disk and blk_alloc_queue_node
+        run: |
+          echo "=== device_add_disk (0xffffff80083c835c) ==="
+          aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
+            --adjust-vma=0xffffff8008080000 \
+            --start-address=0xffffff80083c835c \
+            --stop-address=0xffffff80083c8410 \
+            kernel_0.bin
+
+          echo "=== blk_alloc_queue_node (0xffffff80083b4b54) ==="
+          aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
+            --adjust-vma=0xffffff8008080000 \
+            --start-address=0xffffff80083b4b54 \
+            --stop-address=0xffffff80083b4c50 \
+            kernel_0.bin
+            
