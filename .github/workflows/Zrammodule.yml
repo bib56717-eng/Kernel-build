@@ -38,38 +38,38 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
             toolchains/gcc64
 
-      - name: Download Android 4.9 kernel source
+      - name: Download MediaTek ALPS Q0 4.9.190 kernel source
         run: |
-          mkdir -p kernel
+          REPO="Beright1976/android-kernel-lokmat-mt6765"
+          git clone --depth=1 -b c17s-aosp10 \
+            "https://github.com{REPO}.git" \
+            kernel
 
-          curl -fL \
-            "https://android.googlesource.com/kernel/common/+archive/refs/heads/deprecated/android-4.9.tar.gz" \
-            | tar -xz -C kernel
-          
       - name: Configure kernel for zram and lzo modules
         run: |
           gunzip -c config.gz > kernel/.config
           cd kernel
-          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 190/' Makefile
           sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
+          ./scripts/config --disable CONFIG_MODULE_SIG
+          ./scripts/config --disable CONFIG_MODULE_SIG_FORCE
           ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
       - name: Compile lzo.ko and zram.ko
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
           cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
+          ./scripts/config --disable CONFIG_MODULE_SIG
           make $MAKE_ARGS silentoldconfig
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS arch/arm64/kernel/module.lds
-          cat arch/arm64/kernel/module.lds
           touch Module.symvers
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
