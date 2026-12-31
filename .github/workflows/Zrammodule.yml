@@ -1,0 +1,67 @@
+name: Build lzo.ko and zram.ko (4.9.190+)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'config.gz'
+      - '.github/workflows/build_zram.yml'
+
+jobs:
+  build-modules:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git bc bison flex libssl-dev make cpio python-is-python3
+
+      - name: Download Clang r353983c and GCC 4.9 toolchains
+        run: |
+          mkdir -p toolchains
+          git clone --depth=1 -b android10-release https://googlesource.com clang-tmp
+          mv clang-tmp/clang-r353983c toolchains/
+          rm -rf clang-tmp
+          git clone --depth=1 -b android10-release https://googlesource.com toolchains/gcc64
+
+      - name: Download Android 4.9.190 kernel source
+        run: |
+          git clone --depth=1 -b android-4.9-q https://googlesource.com kernel
+
+      - name: Configure kernel for zram and lzo modules
+        run: |
+          gunzip -c config.gz > kernel/.config
+          cd kernel
+          ./scripts/config --set-str CONFIG_LOCALVERSION "+"
+          ./scripts/config --module CONFIG_ZRAM
+          ./scripts/config --module CONFIG_CRYPTO_LZO
+          touch .scmversion
+
+      - name: Compile lzo.ko and zram.ko
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
+          cd kernel
+          MAKE_ARGS="ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android-"
+          make $MAKE_ARGS olddefconfig
+          make $MAKE_ARGS modules_prepare
+          make $MAKE_ARGS M=crypto lzo.ko
+          make $MAKE_ARGS M=drivers/block/zram modules
+
+      - name: Verify vermagic and collect artifacts
+        run: |
+          mkdir -p output
+          cp kernel/crypto/lzo.ko output/
+          cp kernel/drivers/block/zram/zram.ko output/
+          modinfo output/lzo.ko
+          modinfo output/zram.ko
+
+      - name: Upload compiled modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: zram-lzo-modules-4.9.190
+          path: output/*.ko
+          
