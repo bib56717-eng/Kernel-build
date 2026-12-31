@@ -97,45 +97,48 @@ jobs:
 
       - name: Auto-detect and patch struct gendisk padding from stock Image
         run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
           python3 - << 'EOF'
-          import subprocess, re, sys, json, os
+          import subprocess, re, sys, json, os, struct, shutil
 
           def measure_gendisk_queue_offset():
-              # Compile a 5-line C probe using exact kernel headers & flags to get true offsetof()
-              probe_c = "kernel/drivers/block/zram/abi_probe.c"
-              with open(probe_c, "w") as f:
-                  f.write('#include <linux/genhd.h>\n')
-                  f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
-                  f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
-                  f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+              zram_dir = "kernel/drivers/block/zram"
+              shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
+              try:
+                  with open(f"{zram_dir}/abi_probe.c", "w") as f:
+                      f.write('#include <linux/genhd.h>\n')
+                      f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
+                      f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
+                      f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+                  with open(f"{zram_dir}/Makefile", "w") as f:
+                      f.write("obj-m := abi_probe.o\n")
 
-              subprocess.check_call([
-                  "make", "-C", "kernel",
-                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
-                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
-                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
-                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
-                  "M=drivers/block/zram", "obj-m=abi_probe.o", "abi_probe.o"
-              ])
+                  subprocess.check_call([
+                      "make", "-C", "kernel",
+                      "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
+                      "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
+                      "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
+                      "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
+                      "M=drivers/block/zram", "modules"
+                  ])
 
-              out = subprocess.check_output([
-                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
-                  "kernel/drivers/block/zram/abi_probe.o"
-              ]).decode("utf-8", errors="ignore")
+                  out = subprocess.check_output([
+                      "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
+                      f"{zram_dir}/abi_probe.o"
+                  ]).decode("utf-8", errors="ignore")
 
-              # Parse 3 little-endian 64-bit integers from .rodata
-              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
-              raw = bytes.fromhex(hex_bytes)
-              import struct
-              fops_off, queue_off, part0_off = struct.unpack("<3Q", raw[:24])
-              os.remove(probe_c)
-              os.remove("kernel/drivers/block/zram/abi_probe.o")
-              return fops_off, queue_off, part0_off
+                  hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
+                  fops_off, queue_off, part0_off = struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
+                  return fops_off, queue_off, part0_off
+              finally:
+                  shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
+                  for fn in os.listdir(zram_dir):
+                      if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
+                          os.remove(os.path.join(zram_dir, fn))
 
           fops_off, base_queue, part0_off = measure_gendisk_queue_offset()
           print(f"Kernel header struct gendisk offsets: fops={hex(fops_off)}, queue={hex(base_queue)}, part0={hex(part0_off)}")
 
-          # Disassemble stock Image and locate device_add_disk
           stock_asm = subprocess.check_output([
               "aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64", "stock_kernel/Image"
           ]).decode("utf-8", errors="ignore")
@@ -195,8 +198,9 @@ jobs:
 
       - name: Final ABI Verification and collect modules
         run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
           python3 - << 'EOF'
-          import subprocess, re, json, sys, struct, os
+          import subprocess, re, json, sys, struct, os, shutil
 
           with open("stock_kernel/offset_info.json") as jf:
               info = json.load(jf)
@@ -204,31 +208,38 @@ jobs:
           stock_queue = info["stock_queue"]
           delta = info["delta"]
 
-          probe_c = "kernel/drivers/block/zram/abi_probe.c"
-          with open(probe_c, "w") as f:
-              f.write('#include <linux/genhd.h>\n')
-              f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
-              f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
-              f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+          zram_dir = "kernel/drivers/block/zram"
+          shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
+          try:
+              with open(f"{zram_dir}/abi_probe.c", "w") as f:
+                  f.write('#include <linux/genhd.h>\n')
+                  f.write('const unsigned long probe_fops_off = offsetof(struct gendisk, fops);\n')
+                  f.write('const unsigned long probe_queue_off = offsetof(struct gendisk, queue);\n')
+                  f.write('const unsigned long probe_part0_off = offsetof(struct gendisk, part0);\n')
+              with open(f"{zram_dir}/Makefile", "w") as f:
+                  f.write("obj-m := abi_probe.o\n")
 
-          subprocess.check_call([
-              "make", "-C", "kernel",
-              "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
-              "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
-              "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
-              "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
-              "M=drivers/block/zram", "obj-m=abi_probe.o", "abi_probe.o"
-          ])
+              subprocess.check_call([
+                  "make", "-C", "kernel",
+                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
+                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
+                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
+                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
+                  "M=drivers/block/zram", "modules"
+              ])
 
-          out = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
-              "kernel/drivers/block/zram/abi_probe.o"
-          ]).decode("utf-8", errors="ignore")
+              out = subprocess.check_output([
+                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
+                  f"{zram_dir}/abi_probe.o"
+              ]).decode("utf-8", errors="ignore")
 
-          hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
-          fops_off, final_queue, part0_off = struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
-          os.remove(probe_c)
-          os.remove("kernel/drivers/block/zram/abi_probe.o")
+              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
+              fops_off, final_queue, part0_off = struct.unpack("<3Q", bytes.fromhex(hex_bytes)[:24])
+          finally:
+              shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
+              for fn in os.listdir(zram_dir):
+                  if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
+                      os.remove(os.path.join(zram_dir, fn))
 
           print("=== FINAL ABI CHECK ===")
           print(f"Target stock queue offset : {hex(stock_queue)}")
@@ -249,6 +260,7 @@ jobs:
           readelf -S output/zram.ko | grep plt || true
           modinfo output/lzo.ko
           modinfo output/zram.ko
+          
           
       - name: Upload compiled modules
         uses: actions/upload-artifact@v4
