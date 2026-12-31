@@ -1,4 +1,4 @@
-name: Check Stock Kernel Struct Offsets
+name: Compare Stock boot.img vs zram.ko Offsets
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
       - '.github/workflows/check_offsets.yml'
 
 jobs:
-  inspect-kernel:
+  compare-offsets:
     runs-on: ubuntu-22.04
 
     steps:
@@ -21,7 +21,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y binutils-aarch64-linux-gnu python3 gzip
 
-      - name: Unpack boot.img.gz and extract kernel binary
+      - name: Unpack boot.img.gz and extract stock kernel
         run: |
           gunzip -c boot.img.gz > boot.img
           python3 - << 'EOF'
@@ -43,7 +43,7 @@ jobs:
               pos += 1
           EOF
 
-      - name: Extract exact struct offsets from stock kernel & zram.ko
+      - name: Compare Stock vs zram.ko Offsets Side-by-Side
         run: |
           python3 - << 'EOF'
           import subprocess, re, os
@@ -58,34 +58,89 @@ jobs:
                   OBJDUMP + [f"--start-address={start}", f"--stop-address={stop}", "kernel_0.bin"]
               ).decode("utf-8", errors="ignore")
 
-          print("=== 1. STOCK: device_add_disk (0xffffff80083c835c .. +0x160) ===")
-          asm_add_disk = dump_range("0xffffff80083c835c", "0xffffff80083c84bc")
+          # 1. Extract key offsets from STOCK device_add_disk
+          asm_add_disk = dump_range("0xffffff80083c835c", "0xffffff80083c84c0")
+          stock_part0 = None
+          stock_queue = None
+          stock_flags = None
+          stock_bdi_in_q = None
+
           for line in asm_add_disk.splitlines():
-              if re.search(r"\b(ldr|str|stp|ldp|add|orr|bl)\b", line):
-                  print(line)
+              m = re.search(r"add\s+x0,\s*x19,\s*#0x([0-9a-f]+)", line)
+              if m and not stock_part0:
+                  stock_part0 = int(m.group(1), 16)
+              m = re.search(r"ldr\s+x9,\s*\[x19,\s*#(\d+)\]", line)
+              if m and not stock_queue:
+                  stock_queue = int(m.group(1))
+              m = re.search(r"ldr\s+w8,\s*\[x19,\s*#(\d+)\]", line)
+              if m and int(m.group(1)) > 800 and not stock_flags:
+                  stock_flags = int(m.group(1))
+              m = re.search(r"ldr\s+x8,\s*\[x9,\s*#(\d+)\]", line)
+              if m and not stock_bdi_in_q:
+                  stock_bdi_in_q = int(m.group(1))
 
-          print("\n=== 2. STOCK: __alloc_disk_node (struct gendisk alloc size & init offsets) ===")
-          asm_alloc = dump_range("0xffffff80083c7f80", "0xffffff80083c8180")
-          for line in asm_alloc.splitlines():
-              if re.search(r"\b(mov|str|stp|add|bl)\b", line):
-                  print(line)
-
-          print("\n=== 3. STOCK: blk_queue_* (request_queue offsets around 0xffffff80083b5200..0x83b5900) ===")
-          asm_blk = dump_range("0xffffff80083b5200", "0xffffff80083b5900")
-          for line in asm_blk.splitlines():
-              if re.search(r"\b(ldr|str|stp|ret)\b", line):
-                  print(line)
+          # 2. Extract offsets from COMPILED zram.ko
+          ko_queue = None
+          ko_fops = None
+          ko_priv = None
+          ko_disasm_add = ""
+          ko_disasm_req = ""
 
           if os.path.exists("zram.ko"):
-              print("\n=== 4. COMPILED zram.ko: zram_add & zram_make_request (offsets only) ===")
               ko_asm = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "zram.ko"]).decode("utf-8", errors="ignore")
-              for fn in ("zram_add", "zram_make_request"):
-                  m = re.search(rf"<{fn}>:.*?(?=\n\n|\Z)", ko_asm, re.S)
-                  if m:
-                      print(f"--- <{fn}> ---")
-                      for line in m.group(0).splitlines():
-                          if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
-                              print(line)
+              m_add = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
+              if m_add:
+                  ko_disasm_add = m_add.group(0)
+                  # Look for stores into gendisk around 0x380..0x3c0 (896..960)
+                  for line in ko_disasm_add.splitlines():
+                      m_s = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#(\d+)\]", line)
+                      if m_s:
+                          val = int(m_s.group(1))
+                          if 880 <= val <= 960:
+                              if not ko_fops:
+                                  ko_fops = val
+                              elif not ko_queue:
+                                  ko_queue = val
+                              elif not ko_priv:
+                                  ko_priv = val
+                      m_p = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#(\d+)\]", line)
+                      if m_p:
+                          val = int(m_p.group(1))
+                          if 880 <= val <= 960:
+                              ko_fops = val
+                              ko_queue = val + 8
+
+              m_req = re.search(r"<zram_make_request>:.*?(?=\n\n|\Z)", ko_asm, re.S)
+              if m_req:
+                  ko_disasm_req = m_req.group(0)
           else:
-              print("\nNOTE: zram.ko not found in repo root (optional).")
+              print("ERROR: zram.ko not found in repo root!")
+
+          print("==========================================================")
+          print("   COMPARISON: STOCK (boot.img) vs COMPILED (zram.ko)")
+          print("==========================================================")
+          print(f"gendisk->part0               : STOCK = {hex(stock_part0) if stock_part0 else '?'} ({stock_part0}) | zram.ko = (check zram_add)")
+          print(f"gendisk->fops                : STOCK = {hex(stock_queue - 8) if stock_queue else '?'} ({stock_queue - 8 if stock_queue else '?'}) | zram.ko = {hex(ko_fops) if ko_fops else '?'} ({ko_fops})")
+          print(f"gendisk->queue               : STOCK = {hex(stock_queue) if stock_queue else '?'} ({stock_queue}) | zram.ko = {hex(ko_queue) if ko_queue else '?'} ({ko_queue})")
+          print(f"gendisk->flags               : STOCK = {hex(stock_flags) if stock_flags else '?'} ({stock_flags})")
+          print(f"request_queue->bdi (in queue): STOCK = {hex(stock_bdi_in_q) if stock_bdi_in_q else '?'} ({stock_bdi_in_q})")
+          print("==========================================================")
+
+          if stock_queue and ko_queue:
+              diff = stock_queue - ko_queue
+              print(f"\n>>> QUEUE OFFSET DIFFERENCE: {diff:+d} bytes <<<")
+              if diff != 0:
+                  print(f"FIX NEEDED: Shift struct gendisk->queue by {diff:+d} bytes!")
+              else:
+                  print("gendisk->queue MATCHES! Check request_queue / bio offsets below:")
+
+          print("\n=== RAW zram.ko <zram_add> (stores & calls) ===")
+          for line in ko_disasm_add.splitlines():
+              if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
+                  print(line)
+
+          print("\n=== RAW zram.ko <zram_make_request> (bio & queue offsets) ===")
+          for line in ko_disasm_req.splitlines():
+              if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
+                  print(line)
           EOF
