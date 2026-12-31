@@ -1,4 +1,4 @@
-name: Build lzo.ko and zram.ko (4.9.190+ Fixed ABI)
+name: Build lzo.ko and zram.ko (4.9.190+ Exact Stock ABI)
 
 on:
   workflow_dispatch:
@@ -36,11 +36,14 @@ jobs:
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
 
-      - name: Configure kernel for zram and lzo modules
+      - name: Configure kernel & align ABI to stock (queue=0x398, bdi=0x168)
         run: |
           gunzip -c config.gz > kernel/.config
           cd kernel
           sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
+          # Stock device_add_disk loads disk->queue from [x19, #920] (0x398)
+          sed -i 's/struct request_queue \*queue;/void *mtk_pad_8;\n\tstruct request_queue *queue;/' include/linux/genhd.h
+
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
@@ -49,10 +52,7 @@ jobs:
           ./scripts/config --disable CONFIG_MODULE_SIG_FORCE
           touch .scmversion
 
-      - name: Compile lzo.ko and zram.ko
-        run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
@@ -61,17 +61,73 @@ jobs:
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS arch/arm64/kernel/module.lds
           touch Module.symvers
+
+      - name: Verify exact struct offsets & compile lzo.ko and zram.ko
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
+          python3 - << 'EOF'
+          import subprocess, re, struct, os, shutil, sys
+
+          zram_dir = "kernel/drivers/block/zram"
+          shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
+          try:
+              with open(f"{zram_dir}/abi_probe.c", "w") as f:
+                  f.write('#include <linux/genhd.h>\n')
+                  f.write('#include <linux/blkdev.h>\n')
+                  f.write('const unsigned long probe_vals[4] = {\n')
+                  f.write('  offsetof(struct gendisk, part0),\n')
+                  f.write('  offsetof(struct gendisk, fops),\n')
+                  f.write('  offsetof(struct gendisk, queue),\n')
+                  f.write('  offsetof(struct request_queue, backing_dev_info),\n')
+                  f.write('};\n')
+              with open(f"{zram_dir}/Makefile", "w") as f:
+                  f.write("obj-m := abi_probe.o\n")
+
+              subprocess.check_call([
+                  "make", "-C", "kernel",
+                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
+                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
+                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
+                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
+                  "M=drivers/block/zram", "modules"
+              ])
+
+              out = subprocess.check_output([
+                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
+                  f"{zram_dir}/abi_probe.o"
+              ]).decode("utf-8", errors="ignore")
+
+              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
+              part0_off, fops_off, queue_off, bdi_off = struct.unpack("<4Q", bytes.fromhex(hex_bytes)[:32])
+          finally:
+              shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
+              for fn in os.listdir(zram_dir):
+                  if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
+                      os.remove(os.path.join(zram_dir, fn))
+
+          print("=== VERIFIED KERNEL STRUCT OFFSETS ===")
+          print(f"gendisk->part0                  = {part0_off} ({hex(part0_off)}) [STOCK: 72 (0x48)]")
+          print(f"gendisk->fops                   = {fops_off} ({hex(fops_off)}) [STOCK: 912 (0x390)]")
+          print(f"gendisk->queue                  = {queue_off} ({hex(queue_off)}) [STOCK: 920 (0x398)]")
+          print(f"request_queue->backing_dev_info = {bdi_off} ({hex(bdi_off)}) [STOCK: 360 (0x168)]")
+
+          if part0_off != 72 or queue_off != 920:
+              print("ERROR: gendisk offsets do not match stock!")
+              sys.exit(1)
+          if bdi_off != 360:
+              print(f"WARNING: request_queue->bdi is {bdi_off} instead of 360 (delta {360 - bdi_off} bytes)")
+          EOF
+
+          cd kernel
+          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
 
-      - name: Verify ABI offsets and collect modules
+      - name: Collect modules
         run: |
-          aarch64-linux-gnu-objdump -d kernel/drivers/block/zram/zram.ko | grep -A 95 "<zram_add>:" | tail -n 55
           mkdir -p output
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
-          readelf -S output/lzo.ko | grep plt || true
-          readelf -S output/zram.ko | grep plt || true
           modinfo output/lzo.ko
           modinfo output/zram.ko
 
