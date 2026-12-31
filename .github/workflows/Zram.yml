@@ -1,15 +1,14 @@
-name: Compare zram.ko and Stock Kernel Offsets
+name: Dump Offsets from Built zram.ko
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'zram.ko'
-      - 'boot.img.gz'
-      - '.github/workflows/compare_zram_offsets.yml'
+      - '.github/workflows/dump_zram_module.yml'
 
 jobs:
-  compare-offsets:
+  dump-zram-ko:
     runs-on: ubuntu-latest
 
     steps:
@@ -21,36 +20,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y binutils-aarch64-linux-gnu
 
-      - name: Disassemble zram.ko (zram_add)
+      - name: Disassemble all functions in zram.ko
         run: |
-          if [ ! -f zram.ko ]; then
-            echo "ERROR: zram.ko not found in repository root!"
+          ZRAM_PATH=$(find . -name "zram.ko" | head -n 1)
+          if [ -z "$ZRAM_PATH" ]; then
+            echo "ERROR: zram.ko not found!"
             exit 1
           fi
+          echo "Inspecting: $ZRAM_PATH"
+          mkdir -p zram_disasm
 
-          mkdir -p work
-          aarch64-linux-gnu-nm -n zram.ko > work/zram_symbols.txt
-          aarch64-linux-gnu-objdump -d zram.ko > work/zram_full.asm
+          aarch64-linux-gnu-nm -n "$ZRAM_PATH" > zram_disasm/zram_symbols.txt
+          aarch64-linux-gnu-objdump -d "$ZRAM_PATH" > zram_disasm/zram_full.asm
 
-          # Витягуємо функцію zram_add (і допоміжні функції, якщо заінлайнені)
-          python3 -c '
-          asm = open("work/zram_full.asm").read()
+          python3 - << 'EOF'
           import re
-          m = re.search(r"([0-9a-f]+ <zram_add>:.*?)(?=\n[0-9a-f]+ <|\Z)", asm, re.S)
-          if m:
-              open("work/zram_add.asm", "w").write(m.group(1))
-              print("=== zram_add disassembly ===")
-              print(m.group(1)[:4000])
-          else:
-              print("zram_add not found, dumping top symbols:")
-              print(open("work/zram_symbols.txt").read()[:2000])
-          '
+          asm = open("zram_disasm/zram_full.asm").read()
+          funcs = re.findall(r"([0-9a-f]+ <([^>]+)>:.*?)(?=\n[0-9a-f]+ <|\Z)", asm, re.S)
+          for body, name in funcs:
+              open(f"zram_disasm/{name}.asm", "w").write(body)
+              if name in ["zram_add", "zram_init", "zram_make_request", "disksize_store", "init_module"]:
+                  print(f"\n==================== {name} ====================")
+                  print(body)
+          EOF
 
-      - name: Upload zram disassembly artifact
+      - name: Upload zram.ko disassembly
         uses: actions/upload-artifact@v4
         with:
-          name: zram-ko-disasm
-          path: |
-            work/zram_add.asm
-            work/zram_symbols.txt
-            
+          name: zram-ko-all-funcs
+          path: zram_disasm/
