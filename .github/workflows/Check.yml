@@ -144,3 +144,8 @@ jobs:
               if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
                   print(line)
           EOF
+      - name: Check bdi_register_owner call in stock device_add_disk
+        run: |
+          aarch64-linux-gnu-objdump -D -b binary -m aarch64 --adjust-vma=0xffffff8008080000 \
+            --start-address=0xffffff80083c8460 --stop-address=0xffffff80083c8500 kernel_0.bin
+          
