@@ -43,24 +43,28 @@ jobs:
               pos += 1
           '
 
-      - name: Disassemble device_add_disk and zram_add
+      - name: Disassemble stock kernel functions and zram.ko
         run: |
-          echo "=== STOCK KERNEL device_add_disk (0xffffff80083c83c0 - 0xffffff80083c8500) ==="
-          aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
-            --adjust-vma=0xffffff8008080000 \
-            --start-address=0xffffff80083c83c0 \
-            --stop-address=0xffffff80083c8500 \
-            kernel_0.bin
+          OBJDUMP="aarch64-linux-gnu-objdump -D -b binary -m aarch64 --adjust-vma=0xffffff8008080000"
 
-          echo "=== STOCK KERNEL bdi_register_owner (0xffffff80081f40e8) ==="
-          aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
-            --adjust-vma=0xffffff8008080000 \
-            --start-address=0xffffff80081f40e8 \
-            --stop-address=0xffffff80081f4150 \
-            kernel_0.bin
+          echo "=== 1. STOCK: device_add_disk (full start to +0x1a0) ==="
+          # PC crashed at 0xffffff80083c840c (+0xb0), so function starts at 0xffffff80083c835c
+          $OBJDUMP --start-address=0xffffff80083c835c --stop-address=0xffffff80083c8500 kernel_0.bin
+
+          echo "=== 2. STOCK: bdi_register_owner (0xffffff80081f40e8) ==="
+          $OBJDUMP --start-address=0xffffff80081f40e8 --stop-address=0xffffff80081f4160 kernel_0.bin
+
+          echo "=== 3. STOCK: Around __alloc_disk_node & blk_alloc_queue (to see struct sizes) ==="
+          # Searching callers or nearby block layer functions around 0x083b0000 - 0x083d0000
+          $OBJDUMP --start-address=0xffffff80083c7e00 --stop-address=0xffffff80083c835c kernel_0.bin
+
+          echo "=== 4. STOCK: blk_queue_* functions (around 0x083b4000 - 0x083b7000) ==="
+          $OBJDUMP --start-address=0xffffff80083b5000 --stop-address=0xffffff80083b6800 kernel_0.bin
 
           if [ -f "zram.ko" ]; then
-            echo "=== COMPILED zram.ko zram_add ==="
-            aarch64-linux-gnu-objdump -d zram.ko | grep -A 55 "<zram_add>:"
-          fi
+            echo "=== 5. COMPILED zram.ko: zram_add (full) ==="
+            aarch64-linux-gnu-objdump -d zram.ko | grep -A 130 "<zram_add>:"
 
+            echo "=== 6. COMPILED zram.ko: zram_make_request (bio & private_data offsets) ==="
+            aarch64-linux-gnu-objdump -d zram.ko | grep -A 70 "<zram_make_request>:"
+          fi
