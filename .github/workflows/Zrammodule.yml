@@ -47,6 +47,7 @@ jobs:
           gunzip -c config.gz > kernel/.config
           cd kernel
           sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
+          sed -i 's/struct request_queue \*queue;/void *mtk_pad_8;\n\tstruct request_queue *queue;/' include/linux/genhd.h
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
