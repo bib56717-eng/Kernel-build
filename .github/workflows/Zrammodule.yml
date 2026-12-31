@@ -18,46 +18,68 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git bc bison flex libssl-dev make cpio curl tar python-is-python3
+          sudo apt-get install -y \
+            git bc bison flex libssl-dev make \
+            cpio curl tar python-is-python3 kmod \
+            libncurses-dev libelf-dev
 
-      - name: Download Clang r353983c and GCC 4.9 toolchains
+      - name: Download Clang r353983c
         run: |
-          HOST="https://googlesource.com"
-          mkdir -p toolchains/clang-r353983c toolchains/gcc64
-          curl -fL "https://${HOST}/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" | tar -xz -C toolchains/clang-r353983c
-          curl -fL "https://${HOST}/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/heads/android10-release.tar.gz" | tar -xz -C toolchains/gcc64
+          mkdir -p toolchains/clang-r353983c
+
+          curl -fL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
+            | tar -xz -C toolchains/clang-r353983c
+
+      - name: Download GCC 4.9 toolchain
+        run: |
+          git clone --depth=1 \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
+            toolchains/gcc64
 
       - name: Download Android 4.9 kernel source
         run: |
-          HOST="https://googlesource.com"
           mkdir -p kernel
-          curl -fL "https://${HOST}/kernel/common/+archive/refs/heads/deprecated/android-4.9.tar.gz" | tar -xz -C kernel
+
+          curl -fL \
+            "https://android.googlesource.com/kernel/common/+archive/refs/heads/deprecated/android-4.9.tar.gz" \
+            | tar -xz -C kernel
 
       - name: Configure kernel for zram and lzo modules
         run: |
           gunzip -c config.gz > kernel/.config
+
           cd kernel
+
           sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 190/' Makefile
+
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
+
           touch .scmversion
 
       - name: Compile lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
+
           cd kernel
+
           MAKE_ARGS="ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android-"
+
           make $MAKE_ARGS olddefconfig
           make $MAKE_ARGS modules_prepare
+
           make $MAKE_ARGS M=crypto lzo.ko
           make $MAKE_ARGS M=drivers/block/zram modules
 
-      - name: Verify vermagic and collect artifacts
+      - name: Verify and collect modules
         run: |
           mkdir -p output
+
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
+
           modinfo output/lzo.ko
           modinfo output/zram.ko
 
