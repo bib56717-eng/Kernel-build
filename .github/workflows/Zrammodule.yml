@@ -21,7 +21,8 @@ jobs:
           sudo apt-get install -y \
             git bc bison flex libssl-dev make \
             cpio curl tar python-is-python3 kmod \
-            libncurses-dev libelf-dev
+            libncurses-dev libelf-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
       - name: Download Clang r353983c
         run: |
@@ -53,13 +54,14 @@ jobs:
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
+          ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
       - name: Compile lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
           cd kernel
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android-"
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS M=crypto lzo.ko
