@@ -98,78 +98,136 @@ jobs:
       - name: Auto-detect and patch struct gendisk padding from stock Image
         run: |
           python3 - << 'EOF'
-          import subprocess, re
+          import subprocess, re, sys, json
 
-          # 1. Inspect baseline offsets in compiled zram.ko (<zram_add>)
-          ko_asm = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-d", "kernel/drivers/block/zram/zram.ko"
-          ]).decode("utf-8", errors="ignore")
+          def get_ko_ptr_offsets(ko_path):
+              ko_asm = subprocess.check_output([
+                  "aarch64-linux-gnu-objdump", "-d", ko_path
+              ]).decode("utf-8", errors="ignore")
 
-          zram_add = re.search(r"<zram_add>:.*?(?=\n\n|\Z)", ko_asm, re.S).group(0)
-          print("=== Baseline <zram_add> instructions ===")
-          for line in zram_add.splitlines()[:55]:
-              print(line)
+              m = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
+              target_asm = m.group(0) if m else ko_asm
 
-          # Extract store offsets into gendisk (str x..., [xReg, #0xOFFSET])
-          ko_stores = [int(m.group(1), 16) for m in re.finditer(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", zram_add)]
-          print("Baseline gendisk 64-bit store offsets in zram_add:", [hex(x) for x in ko_stores])
+              stores = []
+              for line in target_asm.splitlines():
+                  m_str = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
+                  if m_str:
+                      stores.append(int(m_str.group(1), 16))
+                  m_stp = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
+                  if m_stp:
+                      off = int(m_stp.group(1), 16)
+                      stores.extend([off, off + 8])
 
-          # 2. Disassemble stock_kernel/Image and locate device_add_disk
-          # device_add_disk uniquely sets GENHD_FL_UP (0x10) on disk->flags and registers bdi/part0
+              return sorted(set(o for o in stores if 0x38 <= o <= 0x80))
+
+          ptrs = get_ko_ptr_offsets("kernel/drivers/block/zram/zram.ko")
+          print("Detected 64-bit pointer offsets in baseline zram.ko:", [hex(x) for x in ptrs])
+
+          if not ptrs:
+              print("ERROR: Could not find any gendisk pointer stores in baseline zram.ko")
+              sys.exit(1)
+
+          base_queue = 0x48 if 0x48 in ptrs else (ptrs[1] if len(ptrs) >= 2 else ptrs[0])
+          print("Baseline zram.ko queue offset:", hex(base_queue))
+
           stock_asm = subprocess.check_output([
               "aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64", "stock_kernel/Image"
           ]).decode("utf-8", errors="ignore")
 
-          # Find candidate blocks with `orr wX, wY, #0x10` (GENHD_FL_UP)
           candidates = list(re.finditer(r"([0-9a-f]+):\s+[0-9a-f]+\s+orr\s+w\d+,\s*w\d+,\s*#0x10\b", stock_asm))
-          stock_queue_off = None
+          stock_queue = None
 
           for c in candidates:
-              window = stock_asm[max(0, c.start() - 1000) : min(len(stock_asm), c.end() + 1000)]
-              # device_add_disk loads disk->queue and disk->part0 (at offset >= 0x58) and calls bdi_register_owner
+              window = stock_asm[max(0, c.start() - 1200) : min(len(stock_asm), c.end() + 1200)]
               ldrs = [int(m.group(1), 16) for m in re.finditer(r"\bldr\s+x\d+,\s*\[x(?:0|19|20),\s*#0x([0-9a-f]+)\]", window)]
-              if any(0x40 <= off <= 0x78 for off in ldrs) and "bl\t" in window:
-                  print(f"\n=== Matched stock device_add_disk candidate at 0x{c.group(1)} ===")
+              if any(0x40 <= off <= 0x80 for off in ldrs) and "bl\t" in window:
+                  print(f"\n=== Matched stock device_add_disk at 0x{c.group(1)} ===")
                   print(window)
                   for off in ldrs:
-                      if 0x40 <= off <= 0x78:
-                          stock_queue_off = off
+                      if 0x40 <= off <= 0x80:
+                          stock_queue = off
                           break
-                  if stock_queue_off:
+                  if stock_queue:
                       break
 
-          # 3. Calculate delta against baseline fops/queue/private_data offsets and patch genhd.h
-          if ko_stores and stock_queue_off:
-              # In zram_add, consecutive 64-bit stores are: fops, queue, private_data
-              base_fops = ko_stores[0]
-              base_queue = ko_stores[1] if len(ko_stores) > 1 else base_fops + 8
-              delta = stock_queue_off - base_queue
-              print(f"Detected queue offset: stock={hex(stock_queue_off)}, baseline={hex(base_queue)}, delta={delta} bytes")
+          print("Stock Image queue offset:", hex(stock_queue) if stock_queue else "NOT FOUND")
 
-              if delta != 0 and abs(delta) <= 64 and delta % 8 == 0:
-                  with open("kernel/include/linux/genhd.h", "r") as f:
-                      hdr = f.read()
-                  pad_decl = f"char mtk_stock_pad[{delta}];\n\tstruct request_queue *queue;"
-                  hdr = hdr.replace("struct request_queue *queue;", pad_decl, 1)
-                  with open("kernel/include/linux/genhd.h", "w") as f:
-                      f.write(hdr)
-                  print(f"Patched include/linux/genhd.h with {delta}-byte padding before queue")
-              else:
-                  print("No valid positive/aligned delta applied; keeping source layout or inspect log output.")
+          if stock_queue is None:
+              print("ERROR: Failed to extract stock queue offset from Image.")
+              sys.exit(1)
+
+          delta = stock_queue - base_queue
+          print(f"Computed delta = {delta} bytes (stock={hex(stock_queue)}, baseline={hex(base_queue)})")
+
+          with open("stock_kernel/offset_info.json", "w") as jf:
+              json.dump({"stock_queue": stock_queue, "base_queue": base_queue, "delta": delta}, jf)
+
+          if delta != 0:
+              if delta < 0 or delta > 64 or delta % 8 != 0:
+                  print(f"ERROR: Unexpected delta {delta} bytes! Aborting.")
+                  sys.exit(1)
+              with open("kernel/include/linux/genhd.h", "r") as f:
+                  hdr = f.read()
+              pad_decl = f"char mtk_stock_pad[{delta}];\n\tstruct request_queue *queue;"
+              new_hdr, count = re.subn(r"\bstruct request_queue \*queue;", pad_decl, hdr, count=1)
+              assert count == 1, "Failed to replace struct request_queue *queue in genhd.h"
+              with open("kernel/include/linux/genhd.h", "w") as f:
+                  f.write(new_hdr)
+              print(f"SUCCESS: Patched include/linux/genhd.h with char mtk_stock_pad[{delta}] before queue.")
           else:
-              print("WARNING: Could not auto-match offset; inspect disassembly above.")
+              print("SUCCESS: delta == 0, struct gendisk queue offset already matches stock!")
           EOF
 
-      - name: Compile final lzo.ko and zram.ko
+      - name: Recompile final lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
           cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
+          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram clean
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
 
-      - name: Verify and collect modules
+      - name: Final ABI Verification and collect modules
         run: |
+          python3 - << 'EOF'
+          import subprocess, re, json, sys
+
+          with open("stock_kernel/offset_info.json") as jf:
+              info = json.load(jf)
+
+          stock_queue = info["stock_queue"]
+          delta = info["delta"]
+
+          ko_asm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-d", "kernel/drivers/block/zram/zram.ko"
+          ]).decode("utf-8", errors="ignore")
+
+          m = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
+          target_asm = m.group(0) if m else ko_asm
+
+          stores = []
+          for line in target_asm.splitlines():
+              m_str = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
+              if m_str:
+                  stores.append(int(m_str.group(1), 16))
+              m_stp = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", line)
+              if m_stp:
+                  off = int(m_stp.group(1), 16)
+                  stores.extend([off, off + 8])
+
+          final_ptrs = sorted(set(o for o in stores if 0x38 <= o <= 0x80))
+          print("=== FINAL ABI CHECK ===")
+          print(f"Target stock queue offset : {hex(stock_queue)}")
+          print(f"Applied padding delta     : {delta} bytes")
+          print(f"Final zram.ko ptr offsets : {[hex(x) for x in final_ptrs]}")
+
+          if stock_queue not in final_ptrs:
+              print(f"ERROR: Verification failed! {hex(stock_queue)} not found in final zram.ko!")
+              sys.exit(1)
+
+          print("VERIFIED: Final zram.ko queue offset matches stock kernel Image 100%!")
+          EOF
+
           mkdir -p output
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
