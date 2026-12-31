@@ -1,0 +1,56 @@
+name: Compare zram.ko and Stock Kernel Offsets
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'zram.ko'
+      - 'boot.img.gz'
+      - '.github/workflows/compare_zram_offsets.yml'
+
+jobs:
+  compare-offsets:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu
+
+      - name: Disassemble zram.ko (zram_add)
+        run: |
+          if [ ! -f zram.ko ]; then
+            echo "ERROR: zram.ko not found in repository root!"
+            exit 1
+          fi
+
+          mkdir -p work
+          aarch64-linux-gnu-nm -n zram.ko > work/zram_symbols.txt
+          aarch64-linux-gnu-objdump -d zram.ko > work/zram_full.asm
+
+          # Витягуємо функцію zram_add (і допоміжні функції, якщо заінлайнені)
+          python3 -c '
+          asm = open("work/zram_full.asm").read()
+          import re
+          m = re.search(r"([0-9a-f]+ <zram_add>:.*?)(?=\n[0-9a-f]+ <|\Z)", asm, re.S)
+          if m:
+              open("work/zram_add.asm", "w").write(m.group(1))
+              print("=== zram_add disassembly ===")
+              print(m.group(1)[:4000])
+          else:
+              print("zram_add not found, dumping top symbols:")
+              print(open("work/zram_symbols.txt").read()[:2000])
+          '
+
+      - name: Upload zram disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zram-ko-disasm
+          path: |
+            work/zram_add.asm
+            work/zram_symbols.txt
+            
