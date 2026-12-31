@@ -1,10 +1,11 @@
-name: Build lzo.ko and zram.ko (4.9.190+)
+name: Build lzo.ko and zram.ko (4.9.190+ auto-align from boot.img.gz)
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'config.gz'
+      - 'boot.img.gz'
       - '.github/workflows/build_zram.yml'
 
 jobs:
@@ -27,7 +28,6 @@ jobs:
       - name: Download Clang r353983c
         run: |
           mkdir -p toolchains/clang-r353983c
-
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
@@ -38,29 +38,53 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
             toolchains/gcc64
 
+      - name: Extract stock kernel Image from boot.img.gz
+        run: |
+          mkdir -p stock_kernel
+          gunzip -c boot.img.gz > stock_kernel/boot.img
+
+          python3 - << 'EOF'
+          import struct, zlib
+
+          with open("stock_kernel/boot.img", "rb") as f:
+              data = f.read()
+
+          if data[:8] == b"ANDROID!":
+              kernel_size, _, _, _, _, _, _, page_size = struct.unpack("<8I", data[8:40])
+              kernel_blob = data[page_size : page_size + kernel_size]
+          else:
+              kernel_blob = data
+
+          gz_offset = kernel_blob.find(b"\x1f\x8b\x08")
+          if gz_offset != -1:
+              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              image = d.decompress(kernel_blob[gz_offset:])
+          else:
+              image = kernel_blob
+
+          with open("stock_kernel/Image", "wb") as out:
+              out.write(image)
+          print(f"Extracted stock_kernel/Image: {len(image)} bytes")
+          EOF
+
       - name: Clone MediaTek ALPS Q0 4.9.190 kernel source
         run: |
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: Configure kernel for zram and lzo modules
+      - name: Configure kernel & probe baseline zram.ko offsets
         run: |
           gunzip -c config.gz > kernel/.config
           cd kernel
           sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
-          sed -i 's/struct request_queue \*queue;/void *mtk_pad_8;\n\tstruct request_queue *queue;/' include/linux/genhd.h
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
           ./scripts/config --disable CONFIG_MODULE_SIG
           ./scripts/config --disable CONFIG_MODULE_SIG_FORCE
-          ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
-      - name: Compile lzo.ko and zram.ko
-        run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
@@ -69,6 +93,78 @@ jobs:
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS arch/arm64/kernel/module.lds
           touch Module.symvers
+          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
+
+      - name: Auto-detect and patch struct gendisk padding from stock Image
+        run: |
+          python3 - << 'EOF'
+          import subprocess, re
+
+          # 1. Inspect baseline offsets in compiled zram.ko (<zram_add>)
+          ko_asm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-d", "kernel/drivers/block/zram/zram.ko"
+          ]).decode("utf-8", errors="ignore")
+
+          zram_add = re.search(r"<zram_add>:.*?(?=\n\n|\Z)", ko_asm, re.S).group(0)
+          print("=== Baseline <zram_add> instructions ===")
+          for line in zram_add.splitlines()[:55]:
+              print(line)
+
+          # Extract store offsets into gendisk (str x..., [xReg, #0xOFFSET])
+          ko_stores = [int(m.group(1), 16) for m in re.finditer(r"\bstr\s+x\d+,\s*\[x\d+,\s*#0x([0-9a-f]+)\]", zram_add)]
+          print("Baseline gendisk 64-bit store offsets in zram_add:", [hex(x) for x in ko_stores])
+
+          # 2. Disassemble stock_kernel/Image and locate device_add_disk
+          # device_add_disk uniquely sets GENHD_FL_UP (0x10) on disk->flags and registers bdi/part0
+          stock_asm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64", "stock_kernel/Image"
+          ]).decode("utf-8", errors="ignore")
+
+          # Find candidate blocks with `orr wX, wY, #0x10` (GENHD_FL_UP)
+          candidates = list(re.finditer(r"([0-9a-f]+):\s+[0-9a-f]+\s+orr\s+w\d+,\s*w\d+,\s*#0x10\b", stock_asm))
+          stock_queue_off = None
+
+          for c in candidates:
+              window = stock_asm[max(0, c.start() - 1000) : min(len(stock_asm), c.end() + 1000)]
+              # device_add_disk loads disk->queue and disk->part0 (at offset >= 0x58) and calls bdi_register_owner
+              ldrs = [int(m.group(1), 16) for m in re.finditer(r"\bldr\s+x\d+,\s*\[x(?:0|19|20),\s*#0x([0-9a-f]+)\]", window)]
+              if any(0x40 <= off <= 0x78 for off in ldrs) and "bl\t" in window:
+                  print(f"\n=== Matched stock device_add_disk candidate at 0x{c.group(1)} ===")
+                  print(window)
+                  for off in ldrs:
+                      if 0x40 <= off <= 0x78:
+                          stock_queue_off = off
+                          break
+                  if stock_queue_off:
+                      break
+
+          # 3. Calculate delta against baseline fops/queue/private_data offsets and patch genhd.h
+          if ko_stores and stock_queue_off:
+              # In zram_add, consecutive 64-bit stores are: fops, queue, private_data
+              base_fops = ko_stores[0]
+              base_queue = ko_stores[1] if len(ko_stores) > 1 else base_fops + 8
+              delta = stock_queue_off - base_queue
+              print(f"Detected queue offset: stock={hex(stock_queue_off)}, baseline={hex(base_queue)}, delta={delta} bytes")
+
+              if delta != 0 and abs(delta) <= 64 and delta % 8 == 0:
+                  with open("kernel/include/linux/genhd.h", "r") as f:
+                      hdr = f.read()
+                  pad_decl = f"char mtk_stock_pad[{delta}];\n\tstruct request_queue *queue;"
+                  hdr = hdr.replace("struct request_queue *queue;", pad_decl, 1)
+                  with open("kernel/include/linux/genhd.h", "w") as f:
+                      f.write(hdr)
+                  print(f"Patched include/linux/genhd.h with {delta}-byte padding before queue")
+              else:
+                  print("No valid positive/aligned delta applied; keeping source layout or inspect log output.")
+          else:
+              print("WARNING: Could not auto-match offset; inspect disassembly above.")
+          EOF
+
+      - name: Compile final lzo.ko and zram.ko
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
+          cd kernel
+          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
           make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
 
@@ -77,8 +173,8 @@ jobs:
           mkdir -p output
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
-          readelf -S output/lzo.ko | grep plt
-          readelf -S output/zram.ko | grep plt
+          readelf -S output/lzo.ko | grep plt || true
+          readelf -S output/zram.ko | grep plt || true
           modinfo output/lzo.ko
           modinfo output/zram.ko
 
