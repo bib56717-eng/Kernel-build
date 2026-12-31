@@ -48,28 +48,20 @@ jobs:
       - name: Configure kernel for zram and lzo modules
         run: |
           gunzip -c config.gz > kernel/.config
-
           cd kernel
-
           sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 190/' Makefile
-
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
-
           touch .scmversion
 
       - name: Compile lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
-
           cd kernel
-
-          MAKE_ARGS="ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android-"
-
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android-"
           make $MAKE_ARGS olddefconfig
           make $MAKE_ARGS modules_prepare
-
           make $MAKE_ARGS M=crypto lzo.ko
           make $MAKE_ARGS M=drivers/block/zram modules
 
