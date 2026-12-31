@@ -59,7 +59,7 @@ jobs:
           ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
-       - name: Compile lzo.ko and zram.ko
+      - name: Compile lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
           cd kernel
