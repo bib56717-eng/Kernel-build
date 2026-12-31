@@ -38,12 +38,9 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
             toolchains/gcc64
 
-      - name: Download MediaTek ALPS Q0 4.9.190 kernel source
+      - name: Clone MediaTek ALPS Q0 4.9.190 kernel source
         run: |
-          REPO="Beright1976/android-kernel-lokmat-mt6765"
-          git clone --depth=1 -b c17s-aosp10 \
-            "https://github.com{REPO}.git" \
-            kernel
+          git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
       - name: Configure kernel for zram and lzo modules
         run: |
