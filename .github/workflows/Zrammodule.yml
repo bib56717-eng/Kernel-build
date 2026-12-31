@@ -61,7 +61,7 @@ jobs:
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
           cd kernel
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
+          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS M=crypto lzo.ko
