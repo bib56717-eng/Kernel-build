@@ -55,6 +55,7 @@ jobs:
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
           ./scripts/config --module CONFIG_CRYPTO_LZO
+          ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
           ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
@@ -64,7 +65,9 @@ jobs:
           cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
+          ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
           make $MAKE_ARGS modules_prepare
+          make $MAKE_ARGS arch/arm64/kernel/module.lds
           touch Module.symvers
           make $MAKE_ARGS M=crypto lzo.ko
           make $MAKE_ARGS M=drivers/block/zram modules
