@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'boot.img.gz'
+      - 'zram.ko'
       - '.github/workflows/check_offsets.yml'
 
 jobs:
@@ -41,21 +42,25 @@ jobs:
                   pass
               pos += 1
           '
-          ls -lh kernel_*.bin
 
-      - name: Disassemble device_add_disk and blk_alloc_queue_node
+      - name: Disassemble device_add_disk and zram_add
         run: |
-          echo "=== device_add_disk (0xffffff80083c835c) ==="
+          echo "=== STOCK KERNEL device_add_disk (0xffffff80083c83c0 - 0xffffff80083c8500) ==="
           aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
             --adjust-vma=0xffffff8008080000 \
-            --start-address=0xffffff80083c835c \
-            --stop-address=0xffffff80083c8410 \
+            --start-address=0xffffff80083c83c0 \
+            --stop-address=0xffffff80083c8500 \
             kernel_0.bin
 
-          echo "=== blk_alloc_queue_node (0xffffff80083b4b54) ==="
+          echo "=== STOCK KERNEL bdi_register_owner (0xffffff80081f40e8) ==="
           aarch64-linux-gnu-objdump -D -b binary -m aarch64 \
             --adjust-vma=0xffffff8008080000 \
-            --start-address=0xffffff80083b4b54 \
-            --stop-address=0xffffff80083b4c50 \
+            --start-address=0xffffff80081f40e8 \
+            --stop-address=0xffffff80081f4150 \
             kernel_0.bin
-            
+
+          if [ -f "zram.ko" ]; then
+            echo "=== COMPILED zram.ko zram_add ==="
+            aarch64-linux-gnu-objdump -d zram.ko | grep -A 55 "<zram_add>:"
+          fi
+
