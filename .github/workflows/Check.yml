@@ -1,151 +1,87 @@
-name: Compare Stock boot.img vs zram.ko Offsets
+name: Extract Kernel Offsets from boot.img.gz
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'boot.img.gz'
-      - 'zram.ko'
-      - '.github/workflows/check_offsets.yml'
+      - '.github/workflows/extract_offsets.yml'
 
 jobs:
-  compare-offsets:
-    runs-on: ubuntu-22.04
+  disassemble-stock-kernel:
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install binutils-aarch64
+      - name: Install tools and ARM64 binutils
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils-aarch64-linux-gnu python3 gzip
+          sudo apt-get install -y binutils-aarch64-linux-gnu python3-pip abootimg lz4 gzip xz-utils
+          pip install --break-system-packages git+https://github.com
 
-      - name: Unpack boot.img.gz and extract stock kernel
+      - name: Unpack boot.img.gz and extract kernel Image
         run: |
-          gunzip -c boot.img.gz > boot.img
-          python3 - << 'EOF'
-          import zlib
+          mkdir -p work && cd work
+          gunzip -c ../boot.img.gz > boot.img
+          abootimg -x boot.img || true
+
+          # Якщо abootimg не знайшов стандартний заголовок (наприклад, vendor/MTK header), шукаємо gzip/lz4 ядро напряму
+          if [ ! -f zImage ] || [ ! -s zImage ]; then
+            python3 -c '
           data = open("boot.img", "rb").read()
-          pos, idx = 0, 0
-          while True:
-              pos = data.find(b"\x1f\x8b\x08", pos)
-              if pos == -1:
-                  break
-              try:
-                  dec = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[pos:])
-                  if len(dec) > 5000000:
-                      open(f"kernel_{idx}.bin", "wb").write(dec)
-                      print(f"Extracted kernel_{idx}.bin ({len(dec)} bytes)")
-                      idx += 1
-              except Exception:
-                  pass
-              pos += 1
-          EOF
+          idx = data.find(b"\x1f\x8b\x08")
+          if idx != -1:
+              open("kernel.gz", "wb").write(data[idx:])
+          '
+            gunzip -c kernel.gz > Image 2>/dev/null || true
+          else
+            # Пробуємо розпакувати zImage, якщо він стиснутий gzip
+            gunzip -c zImage > Image 2>/dev/null || cp zImage Image
+          fi
 
-      - name: Compare Stock vs zram.ko Offsets Side-by-Side
+          ls -lh Image
+
+      - name: Convert Image to vmlinux ELF with kallsyms
         run: |
-          python3 - << 'EOF'
-          import subprocess, re, os
+          cd work
+          vmlinux-to-elf Image vmlinux.elf
+          aarch64-linux-gnu-nm -n vmlinux.elf > symbols.txt
+          grep -E " (device_add_disk|add_disk|__alloc_disk_node|bdi_register|blk_alloc_queue|blk_queue_logical_block_size|blk_queue_physical_block_size)$" symbols.txt || true
 
-          OBJDUMP = [
-              "aarch64-linux-gnu-objdump", "-D", "-b", "binary",
-              "-m", "aarch64", "--adjust-vma=0xffffff8008080000"
-          ]
-
-          def dump_range(start, stop):
-              return subprocess.check_output(
-                  OBJDUMP + [f"--start-address={start}", f"--stop-address={stop}", "kernel_0.bin"]
-              ).decode("utf-8", errors="ignore")
-
-          # 1. Extract key offsets from STOCK device_add_disk
-          asm_add_disk = dump_range("0xffffff80083c835c", "0xffffff80083c84c0")
-          stock_part0 = None
-          stock_queue = None
-          stock_flags = None
-          stock_bdi_in_q = None
-
-          for line in asm_add_disk.splitlines():
-              m = re.search(r"add\s+x0,\s*x19,\s*#0x([0-9a-f]+)", line)
-              if m and not stock_part0:
-                  stock_part0 = int(m.group(1), 16)
-              m = re.search(r"ldr\s+x9,\s*\[x19,\s*#(\d+)\]", line)
-              if m and not stock_queue:
-                  stock_queue = int(m.group(1))
-              m = re.search(r"ldr\s+w8,\s*\[x19,\s*#(\d+)\]", line)
-              if m and int(m.group(1)) > 800 and not stock_flags:
-                  stock_flags = int(m.group(1))
-              m = re.search(r"ldr\s+x8,\s*\[x9,\s*#(\d+)\]", line)
-              if m and not stock_bdi_in_q:
-                  stock_bdi_in_q = int(m.group(1))
-
-          # 2. Extract offsets from COMPILED zram.ko
-          ko_queue = None
-          ko_fops = None
-          ko_priv = None
-          ko_disasm_add = ""
-          ko_disasm_req = ""
-
-          if os.path.exists("zram.ko"):
-              ko_asm = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "zram.ko"]).decode("utf-8", errors="ignore")
-              m_add = re.search(r"<(zram_add|zram_init)>:.*?(?=\n\n|\Z)", ko_asm, re.S)
-              if m_add:
-                  ko_disasm_add = m_add.group(0)
-                  # Look for stores into gendisk around 0x380..0x3c0 (896..960)
-                  for line in ko_disasm_add.splitlines():
-                      m_s = re.search(r"\bstr\s+x\d+,\s*\[x\d+,\s*#(\d+)\]", line)
-                      if m_s:
-                          val = int(m_s.group(1))
-                          if 880 <= val <= 960:
-                              if not ko_fops:
-                                  ko_fops = val
-                              elif not ko_queue:
-                                  ko_queue = val
-                              elif not ko_priv:
-                                  ko_priv = val
-                      m_p = re.search(r"\bstp\s+x\d+,\s*x\d+,\s*\[x\d+,\s*#(\d+)\]", line)
-                      if m_p:
-                          val = int(m_p.group(1))
-                          if 880 <= val <= 960:
-                              ko_fops = val
-                              ko_queue = val + 8
-
-              m_req = re.search(r"<zram_make_request>:.*?(?=\n\n|\Z)", ko_asm, re.S)
-              if m_req:
-                  ko_disasm_req = m_req.group(0)
-          else:
-              print("ERROR: zram.ko not found in repo root!")
-
-          print("==========================================================")
-          print("   COMPARISON: STOCK (boot.img) vs COMPILED (zram.ko)")
-          print("==========================================================")
-          print(f"gendisk->part0               : STOCK = {hex(stock_part0) if stock_part0 else '?'} ({stock_part0}) | zram.ko = (check zram_add)")
-          print(f"gendisk->fops                : STOCK = {hex(stock_queue - 8) if stock_queue else '?'} ({stock_queue - 8 if stock_queue else '?'}) | zram.ko = {hex(ko_fops) if ko_fops else '?'} ({ko_fops})")
-          print(f"gendisk->queue               : STOCK = {hex(stock_queue) if stock_queue else '?'} ({stock_queue}) | zram.ko = {hex(ko_queue) if ko_queue else '?'} ({ko_queue})")
-          print(f"gendisk->flags               : STOCK = {hex(stock_flags) if stock_flags else '?'} ({stock_flags})")
-          print(f"request_queue->bdi (in queue): STOCK = {hex(stock_bdi_in_q) if stock_bdi_in_q else '?'} ({stock_bdi_in_q})")
-          print("==========================================================")
-
-          if stock_queue and ko_queue:
-              diff = stock_queue - ko_queue
-              print(f"\n>>> QUEUE OFFSET DIFFERENCE: {diff:+d} bytes <<<")
-              if diff != 0:
-                  print(f"FIX NEEDED: Shift struct gendisk->queue by {diff:+d} bytes!")
-              else:
-                  print("gendisk->queue MATCHES! Check request_queue / bio offsets below:")
-
-          print("\n=== RAW zram.ko <zram_add> (stores & calls) ===")
-          for line in ko_disasm_add.splitlines():
-              if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
-                  print(line)
-
-          print("\n=== RAW zram.ko <zram_make_request> (bio & queue offsets) ===")
-          for line in ko_disasm_req.splitlines():
-              if re.search(r"\b(mov|ldr|str|stp|add|bl)\b", line):
-                  print(line)
-          EOF
-      - name: Check bdi_register_owner call in stock device_add_disk
+      - name: Disassemble target functions
         run: |
-          aarch64-linux-gnu-objdump -D -b binary -m aarch64 --adjust-vma=0xffffff8008080000 \
-            --start-address=0xffffff80083c8460 --stop-address=0xffffff80083c8500 kernel_0.bin
-          
+          cd work
+          mkdir -p disasm
+
+          dump_func() {
+            FUNC=$1
+            START=$(awk -v f="$FUNC" '$3 == f {print "0x"$1; exit}' symbols.txt)
+            if [ -n "$START" ]; then
+              STOP=$(python3 -c "print(hex(int('$START', 16) + 0x400))")
+              echo "Dumping $FUNC ($START - $STOP)"
+              aarch64-linux-gnu-objdump -d --start-address=$START --stop-address=$STOP vmlinux.elf > disasm/${FUNC}.asm
+            else
+              echo "Function $FUNC not found!"
+            fi
+          }
+
+          dump_func "device_add_disk"
+          dump_func "__alloc_disk_node"
+          dump_func "bdi_register_owner"
+          dump_func "bdi_register"
+          dump_func "blk_alloc_queue_node"
+          dump_func "blk_queue_logical_block_size"
+          dump_func "blk_queue_physical_block_size"
+
+          # Зберігаємо рядки версії та конфіг, якщо є всередині образу
+          strings Image | grep "Linux version 4.9" | head -n 5 > disasm/kernel_version.txt || true
+
+      - name: Upload disassembly artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-kernel-disasm
+          path: |
+            work/disasm/
+            work/symbols.txt
