@@ -59,26 +59,28 @@ jobs:
           ./scripts/config --disable CONFIG_CC_STACKPROTECTOR_STRONG
           touch .scmversion
 
-      - name: Compile lzo.ko and zram.ko
+       - name: Compile lzo.ko and zram.ko
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$PATH"
           cd kernel
           MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
           make $MAKE_ARGS olddefconfig
           ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
+          make $MAKE_ARGS silentoldconfig
           make $MAKE_ARGS modules_prepare
           make $MAKE_ARGS arch/arm64/kernel/module.lds
+          cat arch/arm64/kernel/module.lds
           touch Module.symvers
-          make $MAKE_ARGS M=crypto lzo.ko
-          make $MAKE_ARGS M=drivers/block/zram modules
+          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
+          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
 
       - name: Verify and collect modules
         run: |
           mkdir -p output
-
           cp kernel/crypto/lzo.ko output/
           cp kernel/drivers/block/zram/zram.ko output/
-
+          readelf -S output/lzo.ko | grep plt
+          readelf -S output/zram.ko | grep plt
           modinfo output/lzo.ko
           modinfo output/zram.ko
 
