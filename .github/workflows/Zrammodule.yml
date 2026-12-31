@@ -35,14 +35,13 @@ jobs:
         run: |
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-
-      - name: Configure kernel & align ABI to stock (queue=0x398, bdi=0x168)
+      - name: Configure kernel & align ABI to stock (fops=0x390, queue=0x398, bdi=0x168)
         run: |
           gunzip -c config.gz > kernel/.config
           cd kernel
           sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
-          # Stock device_add_disk loads disk->queue from [x19, #920] (0x398)
-          sed -i 's/struct request_queue \*queue;/void *mtk_pad_8;\n\tstruct request_queue *queue;/' include/linux/genhd.h
+          # Stock device_add_disk loads fops from [x19, #912] (0x390) and queue from [x19, #920] (0x398)
+          sed -i 's/const struct block_device_operations \*fops;/void *mtk_pad_8;\n\tconst struct block_device_operations *fops;/' include/linux/genhd.h
 
           ./scripts/config --set-str CONFIG_LOCALVERSION "+"
           ./scripts/config --module CONFIG_ZRAM
@@ -111,7 +110,7 @@ jobs:
           print(f"gendisk->queue                  = {queue_off} ({hex(queue_off)}) [STOCK: 920 (0x398)]")
           print(f"request_queue->backing_dev_info = {bdi_off} ({hex(bdi_off)}) [STOCK: 360 (0x168)]")
 
-          if part0_off != 72 or queue_off != 920:
+          if part0_off != 72 or fops_off != 912 or queue_off != 920:
               print("ERROR: gendisk offsets do not match stock!")
               sys.exit(1)
           if bdi_off != 360:
