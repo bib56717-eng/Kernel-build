@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils-aarch64-linux-gnu python3-pip abootimg lz4 gzip xz-utils
-          pip install --break-system-packages git+https://github.com
+          pip install --break-system-packages vmlinux-to-elf
 
       - name: Unpack boot.img.gz and extract kernel Image
         run: |
@@ -27,17 +27,10 @@ jobs:
           gunzip -c ../boot.img.gz > boot.img
           abootimg -x boot.img || true
 
-          # Якщо abootimg не знайшов стандартний заголовок (наприклад, vendor/MTK header), шукаємо gzip/lz4 ядро напряму
           if [ ! -f zImage ] || [ ! -s zImage ]; then
-            python3 -c '
-          data = open("boot.img", "rb").read()
-          idx = data.find(b"\x1f\x8b\x08")
-          if idx != -1:
-              open("kernel.gz", "wb").write(data[idx:])
-          '
+            python3 -c 'data = open("boot.img", "rb").read(); idx = data.find(b"\x1f\x8b\x08"); open("kernel.gz", "wb").write(data[idx:]) if idx != -1 else None'
             gunzip -c kernel.gz > Image 2>/dev/null || true
           else
-            # Пробуємо розпакувати zImage, якщо він стиснутий gzip
             gunzip -c zImage > Image 2>/dev/null || cp zImage Image
           fi
 
@@ -75,7 +68,6 @@ jobs:
           dump_func "blk_queue_logical_block_size"
           dump_func "blk_queue_physical_block_size"
 
-          # Зберігаємо рядки версії та конфіг, якщо є всередині образу
           strings Image | grep "Linux version 4.9" | head -n 5 > disasm/kernel_version.txt || true
 
       - name: Upload disassembly artifacts
