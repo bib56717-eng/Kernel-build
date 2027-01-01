@@ -25,18 +25,21 @@ jobs:
             python3 python3-pip binutils-aarch64-linux-gnu cpio abootimg
           pip3 install vmlinux-to-elf capstone pyelftools
 
-      - name: Download Clang r353983c
+      - name: 3. Download Clang r353983c & GCC 4.9
         run: |
-          mkdir -p toolchains/clang-r353983c
+          mkdir -p toolchains/clang-r353983c toolchains/gcc
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
+
+          curl -fL \
+            "https://googlesource.com" \
+            | tar -xz -C toolchains/gcc
 
       - name: 4. Unpack boot.img.gz & config.gz from Root
         run: |
           mkdir -p stock_extract
 
-          # Перевірка та розпакування config.gz з кореня
           if [ -f "config.gz" ]; then
             echo "Found config.gz in repository root"
             gunzip -c config.gz > stock_extract/stock.config
@@ -48,7 +51,6 @@ jobs:
             exit 1
           fi
 
-          # Перевірка та розпакування boot.img.gz з кореня
           if [ -f "boot.img.gz" ]; then
             gunzip -c boot.img.gz > stock_extract/boot.img
           elif [ -f "boot.img" ]; then
@@ -76,19 +78,22 @@ jobs:
           vmlinux-to-elf Image vmlinux.elf
           cd ..
 
-      - name: Clone MediaTek ALPS Q0 4.9.190 kernel source
+      - name: 5. Clone MediaTek ALPS Q0 4.9.190 kernel source
         run: |
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: 6. Apply config.gz & Inspect Stock Offsets
+      - name: 6. Apply config.gz, Fix yylloc & Inspect Stock Offsets
         run: |
           cp stock_extract/stock.config kernel/.config
           cd kernel
 
+          # Фікс помилки multiple definition of 'yylloc' на Ubuntu 22.04
+          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.lex.c_shipped || true
+          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.l || true
+
           echo "=== STOCK ZRAM / ZSMALLOC / LZO SETTINGS ==="
           grep -E "CONFIG_(ZRAM|ZSMALLOC|CRYPTO_LZO|LZO_COMPRESS|CRYPTO_LZ4|MODVERSIONS|LOCALVERSION)" .config || true
 
-          # Витягуємо точний LOCALVERSION зі стокового Image
           LOCALVER=$(python3 -c '
           import re
           img = open("../stock_extract/Image", "rb").read()
@@ -100,14 +105,12 @@ jobs:
           ./scripts/config --set-str LOCALVERSION "$LOCALVER"
           ./scripts/config --disable LOCALVERSION_AUTO
 
-          # Вмикаємо LZO та ZRAM як модулі, залишаючи решту налаштувань зі стокового config.gz
           ./scripts/config --module CRYPTO_LZO
           ./scripts/config --module LZO_COMPRESS
           ./scripts/config --module LZO_DECOMPRESS
           ./scripts/config --module ZRAM
           ./scripts/config --enable ZRAM_WRITEBACK
 
-          # Дизасемблер стокового device_add_disk для перевірки зміщень struct gendisk
           python3 - << 'EOF'
           import subprocess, re
           disasm = subprocess.check_output([
@@ -123,16 +126,17 @@ jobs:
 
       - name: 7. Build Compression & zram.ko Modules
         run: |
-          export PATH="$PWD/toolchains/clang/bin:$PWD/toolchains/gcc/bin:$PATH"
+          export PATH="$PWD/toolchains/clang-r353983c/bin:$PWD/toolchains/gcc/bin:$PATH"
           cd kernel
 
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) modules_prepare
+          MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
 
-          # Збірка модулів LZO (бібліотека + crypto API) та ZRAM
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=lib/lzo modules || true
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=crypto lzo.ko || true
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=drivers/block/zram zram.ko
+          make $MAKE_ARGS olddefconfig
+          make $MAKE_ARGS -j$(nproc) modules_prepare
+
+          make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
+          make $MAKE_ARGS -j$(nproc) M=crypto lzo.ko || true
+          make $MAKE_ARGS -j$(nproc) M=drivers/block/zram zram.ko
 
       - name: 8. Inject Stock CRC (CONFIG_MODVERSIONS=y) into Compiled .ko
         run: |
