@@ -27,15 +27,12 @@ jobs:
 
       - name: 3. Download Clang r353983c & GCC 4.9
         run: |
-          mkdir -p toolchains/clang-r353983c toolchains/gcc
+          mkdir -p toolchains/clang-r353983c
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
 
-          curl -fL \
-            "https://googlesource.com" \
-            | tar -xz -C toolchains/gcc
-
+        
       - name: 4. Unpack boot.img.gz & config.gz from Root
         run: |
           mkdir -p stock_extract
@@ -126,17 +123,18 @@ jobs:
 
       - name: 7. Build Compression & zram.ko Modules
         run: |
-          export PATH="$PWD/toolchains/clang-r353983c/bin:$PWD/toolchains/gcc/bin:$PATH"
-          cd kernel
+         export PATH="$PWD/toolchains/clang-r353983c/bin:$PATH"
+         cd kernel
 
-          MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
+         MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
 
-          make $MAKE_ARGS olddefconfig
-          make $MAKE_ARGS -j$(nproc) modules_prepare
+         make $MAKE_ARGS olddefconfig
+         make $MAKE_ARGS -j$(nproc) modules_prepare
 
-          make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
-          make $MAKE_ARGS -j$(nproc) M=crypto lzo.ko || true
-          make $MAKE_ARGS -j$(nproc) M=drivers/block/zram zram.ko
+         make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
+         make $MAKE_ARGS -j$(nproc) M=crypto lzo.ko || true
+         make $MAKE_ARGS -j$(nproc) M=drivers/block/zram zram.ko
+
 
       - name: 8. Inject Stock CRC (CONFIG_MODVERSIONS=y) into Compiled .ko
         run: |
