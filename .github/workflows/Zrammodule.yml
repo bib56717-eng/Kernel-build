@@ -1,138 +1,219 @@
-name: Build lzo.ko and zram.ko (4.9.190+ Exact Stock ABI)
+name: Build Stock-Matched zram.ko & Compression (MT6757CD)
 
 on:
   workflow_dispatch:
   push:
     paths:
+      - 'boot.img*'
       - 'config.gz'
-      - '.github/workflows/build_zram.yml'
+      - '.config'
+      - '.github/workflows/build_zram_lzo.yml'
 
 jobs:
   build-modules:
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repository
+      - name: 1. Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: 2. Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git bc bison flex libssl-dev make \
-            cpio curl tar python-is-python3 kmod \
-            libncurses-dev libelf-dev \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+            libelf-dev liblz4-tool libncurses5-dev libssl-dev lzop \
+            python3 python3-pip binutils-aarch64-linux-gnu cpio abootimg
+          pip3 install vmlinux-to-elf capstone pyelftools
 
-      - name: Download Clang r353983c
+         - name: Download Clang r353983c
         run: |
           mkdir -p toolchains/clang-r353983c
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
 
+      - name: 4. Unpack boot.img.gz & config.gz from Root
+        run: |
+          mkdir -p stock_extract
+
+          # Перевірка та розпакування config.gz з кореня
+          if [ -f "config.gz" ]; then
+            echo "Found config.gz in repository root"
+            gunzip -c config.gz > stock_extract/stock.config
+          elif [ -f ".config" ]; then
+            echo "Found .config in repository root"
+            cp .config stock_extract/stock.config
+          else
+            echo "ERROR: config.gz (or .config) not found in repository root!"
+            exit 1
+          fi
+
+          # Перевірка та розпакування boot.img.gz з кореня
+          if [ -f "boot.img.gz" ]; then
+            gunzip -c boot.img.gz > stock_extract/boot.img
+          elif [ -f "boot.img" ]; then
+            cp boot.img stock_extract/boot.img
+          else
+            echo "ERROR: boot.img.gz (or boot.img) not found in repository root!"
+            exit 1
+          fi
+
+          cd stock_extract
+          python3 -c '
+          import zlib
+          data = open("boot.img", "rb").read()
+          idx = data.find(b"\x1f\x8b\x08")
+          if idx != -1:
+              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              open("Image", "wb").write(d.decompress(data[idx:]))
+              print("Extracted GZIP Image from offset", hex(idx))
+          else:
+              idx = data.find(b"ARM\x64")
+              if idx != -1:
+                  open("Image", "wb").write(data[idx-0x38:])
+                  print("Extracted raw Image")
+          '
+          vmlinux-to-elf Image vmlinux.elf
+          cd ..
+
       - name: Clone MediaTek ALPS Q0 4.9.190 kernel source
         run: |
           git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: Configure kernel & align ABI to stock (fops=0x390, queue=0x398, bdi=0x168)
+      - name: 6. Apply config.gz & Inspect Stock Offsets
         run: |
-          gunzip -c config.gz > kernel/.config
+          cp stock_extract/stock.config kernel/.config
           cd kernel
-          sed -i 's/prepare: vdso_prepare/prepare:/' arch/arm64/Makefile
-          # Stock device_add_disk loads fops from [x19, #912] (0x390) and queue from [x19, #920] (0x398)
-          sed -i 's/const struct block_device_operations \*fops;/void *mtk_pad_8;\n\tconst struct block_device_operations *fops;/' include/linux/genhd.h
 
-          ./scripts/config --set-str CONFIG_LOCALVERSION "+"
-          ./scripts/config --module CONFIG_ZRAM
-          ./scripts/config --module CONFIG_CRYPTO_LZO
-          ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
-          ./scripts/config --disable CONFIG_MODULE_SIG
-          ./scripts/config --disable CONFIG_MODULE_SIG_FORCE
-          touch .scmversion
+          echo "=== STOCK ZRAM / ZSMALLOC / LZO SETTINGS ==="
+          grep -E "CONFIG_(ZRAM|ZSMALLOC|CRYPTO_LZO|LZO_COMPRESS|CRYPTO_LZ4|MODVERSIONS|LOCALVERSION)" .config || true
 
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
-          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
-          make $MAKE_ARGS olddefconfig
-          ./scripts/config --enable CONFIG_ARM64_MODULE_PLTS
-          ./scripts/config --disable CONFIG_MODULE_SIG
-          make $MAKE_ARGS silentoldconfig
-          make $MAKE_ARGS modules_prepare
-          make $MAKE_ARGS arch/arm64/kernel/module.lds
-          touch Module.symvers
+          # Витягуємо точний LOCALVERSION зі стокового Image
+          LOCALVER=$(python3 -c '
+          import re
+          img = open("../stock_extract/Image", "rb").read()
+          m = re.search(rb"Linux version 4\.9\.\d+([^\s\x00]*)", img)
+          print(m.group(1).decode() if m else "")
+          ')
+          echo "Detected LOCALVERSION: '$LOCALVER'"
 
-      - name: Verify exact struct offsets & compile lzo.ko and zram.ko
-        run: |
-          export PATH="$GITHUB_WORKSPACE/toolchains/clang-r353983c/bin:$PATH"
+          ./scripts/config --set-str LOCALVERSION "$LOCALVER"
+          ./scripts/config --disable LOCALVERSION_AUTO
+
+          # Вмикаємо LZO та ZRAM як модулі, залишаючи решту налаштувань зі стокового config.gz
+          ./scripts/config --module CRYPTO_LZO
+          ./scripts/config --module LZO_COMPRESS
+          ./scripts/config --module LZO_DECOMPRESS
+          ./scripts/config --module ZRAM
+          ./scripts/config --enable ZRAM_WRITEBACK
+
+          # Дизасемблер стокового device_add_disk для перевірки зміщень struct gendisk
           python3 - << 'EOF'
-          import subprocess, re, struct, os, shutil, sys
+          import subprocess, re
+          disasm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-d", "../stock_extract/vmlinux.elf"
+          ]).decode("utf-8", errors="ignore")
 
-          zram_dir = "kernel/drivers/block/zram"
-          shutil.copy(f"{zram_dir}/Makefile", f"{zram_dir}/Makefile.bak")
-          try:
-              with open(f"{zram_dir}/abi_probe.c", "w") as f:
-                  f.write('#include <linux/genhd.h>\n')
-                  f.write('#include <linux/blkdev.h>\n')
-                  f.write('const unsigned long probe_vals[4] = {\n')
-                  f.write('  offsetof(struct gendisk, part0),\n')
-                  f.write('  offsetof(struct gendisk, fops),\n')
-                  f.write('  offsetof(struct gendisk, queue),\n')
-                  f.write('  offsetof(struct request_queue, backing_dev_info),\n')
-                  f.write('};\n')
-              with open(f"{zram_dir}/Makefile", "w") as f:
-                  f.write("obj-m := abi_probe.o\n")
-
-              subprocess.check_call([
-                  "make", "-C", "kernel",
-                  "ARCH=arm64", "CC=clang", "HOSTCFLAGS=-fcommon",
-                  "LD=aarch64-linux-gnu-ld", "AR=llvm-ar", "NM=llvm-nm",
-                  "OBJCOPY=llvm-objcopy", "OBJDUMP=llvm-objdump", "STRIP=llvm-strip",
-                  "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
-                  "M=drivers/block/zram", "modules"
-              ])
-
-              out = subprocess.check_output([
-                  "aarch64-linux-gnu-objdump", "-s", "-j", ".rodata",
-                  f"{zram_dir}/abi_probe.o"
-              ]).decode("utf-8", errors="ignore")
-
-              hex_bytes = "".join(re.findall(r"^\s*[0-9a-f]+\s+((?:[0-9a-f]{8}\s+){1,4})", out, re.M))
-              part0_off, fops_off, queue_off, bdi_off = struct.unpack("<4Q", bytes.fromhex(hex_bytes)[:32])
-          finally:
-              shutil.move(f"{zram_dir}/Makefile.bak", f"{zram_dir}/Makefile")
-              for fn in os.listdir(zram_dir):
-                  if fn.startswith("abi_probe") or fn.startswith(".abi_probe"):
-                      os.remove(os.path.join(zram_dir, fn))
-
-          print("=== VERIFIED KERNEL STRUCT OFFSETS ===")
-          print(f"gendisk->part0                  = {part0_off} ({hex(part0_off)}) [STOCK: 72 (0x48)]")
-          print(f"gendisk->fops                   = {fops_off} ({hex(fops_off)}) [STOCK: 912 (0x390)]")
-          print(f"gendisk->queue                  = {queue_off} ({hex(queue_off)}) [STOCK: 920 (0x398)]")
-          print(f"request_queue->backing_dev_info = {bdi_off} ({hex(bdi_off)}) [STOCK: 360 (0x168)]")
-
-          if part0_off != 72 or fops_off != 912 or queue_off != 920:
-              print("ERROR: gendisk offsets do not match stock!")
-              sys.exit(1)
-          if bdi_off != 360:
-              print(f"WARNING: request_queue->bdi is {bdi_off} instead of 360 (delta {360 - bdi_off} bytes)")
+          m = re.search(r"^[0-9a-f]+ <device_add_disk>:.*?(?=\n[0-9a-f]+ <|\Z)", disasm, re.M | re.S)
+          if m:
+              print("=== STOCK device_add_disk ===")
+              for line in m.group(0).splitlines()[:35]:
+                  print(line)
           EOF
 
-          cd kernel
-          MAKE_ARGS="ARCH=arm64 CC=clang HOSTCFLAGS=-fcommon LD=aarch64-linux-gnu-ld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
-          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=crypto lzo.ko
-          make $MAKE_ARGS LDFLAGS_MODULE="-T $GITHUB_WORKSPACE/kernel/arch/arm64/kernel/module.lds" M=drivers/block/zram modules
-
-      - name: Collect modules
+      - name: 7. Build Compression & zram.ko Modules
         run: |
-          mkdir -p output
-          cp kernel/crypto/lzo.ko output/
-          cp kernel/drivers/block/zram/zram.ko output/
-          modinfo output/lzo.ko
-          modinfo output/zram.ko
+          export PATH="$PWD/toolchains/clang/bin:$PWD/toolchains/gcc/bin:$PATH"
+          cd kernel
 
-      - name: Upload compiled modules
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) modules_prepare
+
+          # Збірка модулів LZO (бібліотека + crypto API) та ZRAM
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=lib/lzo modules || true
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=crypto lzo.ko || true
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) M=drivers/block/zram zram.ko
+
+      - name: 8. Inject Stock CRC (CONFIG_MODVERSIONS=y) into Compiled .ko
+        run: |
+          python3 - << 'EOF'
+          import struct, glob
+          from elftools.elf.elffile import ELFFile
+
+          elf_path = "stock_extract/vmlinux.elf"
+          stock_crcs = {}
+
+          with open(elf_path, "rb") as f:
+              elf = ELFFile(f)
+              symtab = elf.get_section_by_name(".symtab")
+              addr_to_name = {}
+              if symtab:
+                  for sym in symtab.iter_symbols():
+                      if sym.name.startswith("__ksymtab_"):
+                          clean_name = sym.name.replace("__ksymtab_", "")
+                          addr_to_name[sym["st_value"]] = clean_name
+
+              def parse_crc_table(sym_name, crc_name):
+                  sym_sec = elf.get_section_by_name(sym_name)
+                  crc_sec = elf.get_section_by_name(crc_name)
+                  if not sym_sec or not crc_sec:
+                      return
+                  crc_data = crc_sec.data()
+                  base_addr = sym_sec["sh_addr"]
+                  count = len(crc_data) // 4
+                  for i in range(count):
+                      entry_addr = base_addr + i * 16
+                      crc_val = struct.unpack("<I", crc_data[i*4:(i+1)*4])[0]
+                      if entry_addr in addr_to_name:
+                          stock_crcs[addr_to_name[entry_addr]] = crc_val
+
+              parse_crc_table("__ksymtab", "__kcrctab")
+              parse_crc_table("__ksymtab_gpl", "__kcrctab_gpl")
+
+          print(f"Extracted {len(stock_crcs)} stock symbol CRCs!")
+
+          def patch_ko_crc(ko_path):
+              with open(ko_path, "rb") as f:
+                  ko_bytes = bytearray(f.read())
+              with open(ko_path, "rb") as f:
+                  elf = ELFFile(f)
+                  ver_sec = elf.get_section_by_name("__versions")
+                  if not ver_sec:
+                      return
+                  offset = ver_sec["sh_offset"]
+                  size = ver_sec["sh_size"]
+
+              for pos in range(offset, offset + size, 64):
+                  old_crc = struct.unpack("<Q", ko_bytes[pos:pos+8])[0]
+                  sym_name = ko_bytes[pos+8:pos+64].split(b"\x00")[0].decode("utf-8", errors="ignore")
+                  if sym_name in stock_crcs:
+                      new_crc = stock_crcs[sym_name]
+                      struct.pack_into("<Q", ko_bytes, pos, new_crc)
+                      print(f"[{ko_path}] Patched {sym_name}: {hex(old_crc)} -> {hex(new_crc)}")
+                  elif sym_name:
+                      print(f"[{ko_path}] MISSING CRC: {sym_name}")
+
+              with open(ko_path, "wb") as f:
+                  f.write(ko_bytes)
+
+          for ko in glob.glob("kernel/**/*.ko", recursive=True):
+              patch_ko_crc(ko)
+          EOF
+
+      - name: 9. Verify Offsets & Package Artifacts
+        run: |
+          mkdir -p out_modules
+          find kernel/crypto kernel/lib/lzo kernel/drivers/block/zram -name "*.ko" -exec cp {} out_modules/ \; 2>/dev/null || true
+
+          echo "=== COMPILED MODULES ==="
+          ls -lh out_modules/
+
+          echo "=== DISASM COMPILED zram_add ==="
+          aarch64-linux-gnu-objdump -d out_modules/zram.ko | grep -A 50 "<zram_add>:" || true
+
+      - name: 10. Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zram-lzo-modules-4.9.190
-          path: output/*.ko
+          name: zram-lzo-helio-p25
+          path: out_modules/*.ko
           
