@@ -25,7 +25,7 @@ jobs:
             python3 python3-pip binutils-aarch64-linux-gnu cpio abootimg
           pip3 install vmlinux-to-elf capstone pyelftools
 
-         - name: Download Clang r353983c
+      - name: Download Clang r353983c
         run: |
           mkdir -p toolchains/clang-r353983c
           curl -fL \
