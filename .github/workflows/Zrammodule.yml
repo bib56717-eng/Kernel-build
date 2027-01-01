@@ -123,18 +123,21 @@ jobs:
 
       - name: 7. Build Compression & zram.ko Modules
         run: |
-         export PATH="$PWD/toolchains/clang-r353983c/bin:$PATH"
-         cd kernel
+          export PATH="$PWD/toolchains/clang-r353983c/bin:$PATH"
+          cd kernel
 
-         MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
+          MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
 
-         make $MAKE_ARGS olddefconfig
-         make $MAKE_ARGS -j$(nproc) modules_prepare
+          make $MAKE_ARGS olddefconfig
+          make $MAKE_ARGS -j$(nproc) prepare scripts
 
-         make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
-         make $MAKE_ARGS -j$(nproc) M=crypto lzo.ko || true
-         make $MAKE_ARGS -j$(nproc) M=drivers/block/zram zram.ko
+          # Створюємо порожній Module.symvers, щоб modpost згенерував секцію __versions
+          touch Module.symvers
 
+          # Збираємо модулі через M=... modules (з проходженням MODPOST)
+          make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
+          make $MAKE_ARGS -j$(nproc) M=crypto modules || true
+          make $MAKE_ARGS -j$(nproc) M=drivers/block/zram modules
 
       - name: 8. Inject Stock CRC (CONFIG_MODVERSIONS=y) into Compiled .ko
         run: |
