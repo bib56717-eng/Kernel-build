@@ -18,14 +18,17 @@ jobs:
       - name: 2. Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git \
             libelf-dev liblz4-tool libncurses5-dev libssl-dev lzop \
             python3 python3-pip binutils-aarch64-linux-gnu cpio abootimg
+
           pip3 install vmlinux-to-elf pyelftools
 
       - name: 3. Download Clang r353983c
         run: |
           mkdir -p toolchains/clang-r353983c
+
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
@@ -71,7 +74,10 @@ jobs:
                   raise SystemExit("ERROR: Kernel Image not found")
           '
 
+          test -s Image
+
           vmlinux-to-elf Image vmlinux.elf
+
           cd ..
 
       - name: 5. Clone MediaTek 4.9.190 kernel source
@@ -79,7 +85,7 @@ jobs:
           git clone --depth=1 -b c17s-aosp10 \
             https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: 6. Configure kernel & create lite_zram module
+      - name: 6. Detect Stock Bio Offsets & Generate lite_zram.c
         run: |
           cp stock_extract/stock.config kernel/.config
           cd kernel
@@ -100,19 +106,62 @@ jobs:
           ./scripts/config --set-str LOCALVERSION "$LOCALVER"
           ./scripts/config --disable LOCALVERSION_AUTO
 
+          BIO_IOVEC_OFF=$(python3 - << 'EOF'
+          import subprocess
+          import re
+          import sys
+
+          disasm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump",
+              "-d",
+              "../stock_extract/vmlinux.elf"
+          ]).decode("utf-8", errors="ignore")
+
+          m = re.search(
+              r"^[0-9a-f]+ <bio_free>:.*?(?=\n[0-9a-f]+ <|\Z)",
+              disasm,
+              re.M | re.S
+          )
+
+          off = 88
+
+          if m:
+              lines = m.group(0).splitlines()[:30]
+              print("\n".join(lines), file=sys.stderr)
+
+              for line in lines:
+                  lm = re.search(
+                      r"ldr\s+x\d+,\s*\[x(?:0|19),\s*#(\d+)\]",
+                      line
+                  )
+
+                  if lm:
+                      val = int(lm.group(1))
+
+                      if 72 <= val <= 136:
+                          off = val
+                          break
+
+          print(off)
+          EOF
+          )
+
+          echo "Detected stock struct bio -> bi_io_vec offset: $BIO_IOVEC_OFF"
+
           mkdir -p ../lite_zram_src
 
           cat << 'EOF' > ../lite_zram_src/Makefile
           obj-m += lite_zram.o
           EOF
 
-          cat << 'EOF' > ../lite_zram_src/lite_zram.c
+          cat << EOF > ../lite_zram_src/lite_zram.c
           #include <linux/module.h>
           #include <linux/kernel.h>
           #include <linux/init.h>
           #include <linux/blkdev.h>
           #include <linux/bio.h>
           #include <linux/vmalloc.h>
+          #include <linux/slab.h>
           #include <linux/highmem.h>
           #include <linux/lzo.h>
           #include <linux/zsmalloc.h>
@@ -122,11 +171,22 @@ jobs:
           #define LITE_ZRAM_SECTOR_SIZE (1 << LITE_ZRAM_SECTOR_SHIFT)
           #define LITE_ZRAM_SECTORS_PER_PAGE (PAGE_SIZE / LITE_ZRAM_SECTOR_SIZE)
 
-          /* Stock offsets MT6757CD 4.9.190 */
-          #define STK_GENDISK_FOPS_OFF  912
+          #define STK_GENDISK_FOPS_OFF 912
           #define STK_GENDISK_QUEUE_OFF 920
-          #define STK_GENDISK_PRIV_OFF  928
-          #define STK_QUEUE_FLAGS_OFF   376
+          #define STK_GENDISK_PRIV_OFF 928
+          #define STK_QUEUE_FLAGS_OFF 376
+
+          #define STK_BIO_OPF_OFF 24
+          #define STK_BIO_SECTOR_OFF 32
+          #define STK_BIO_SIZE_OFF 40
+          #define STK_BIO_IDX_OFF 48
+          #define STK_BIO_IOVEC_OFF ${BIO_IOVEC_OFF}
+
+          struct stk_bio_vec {
+              struct page *bv_page;
+              unsigned int bv_len;
+              unsigned int bv_offset;
+          };
 
           static unsigned long disksize_mb = 1536;
           module_param(disksize_mb, ulong, 0444);
@@ -152,8 +212,10 @@ jobs:
           static DEFINE_PER_CPU(void *, lz_workmem);
           static DEFINE_PER_CPU(void *, lz_dstmem);
 
-          static int lite_zram_read_page(struct lite_zram_dev *dev,
-                                         struct page *page, u32 index)
+          static int lite_zram_read_page(
+              struct lite_zram_dev *dev,
+              struct page *page,
+              u32 index)
           {
               unsigned long handle;
               unsigned int size;
@@ -166,11 +228,11 @@ jobs:
               size = dev->table[index].size;
               spin_unlock(&dev->lock);
 
-              dst = kmap_atomic(page);
+              dst = kmap(page);
 
               if (!handle) {
                   memset(dst, 0, PAGE_SIZE);
-                  kunmap_atomic(dst);
+                  kunmap(page);
                   return 0;
               }
 
@@ -179,66 +241,88 @@ jobs:
               if (size == PAGE_SIZE) {
                   memcpy(dst, src, PAGE_SIZE);
               } else {
-                  ret = lzo1x_decompress_safe(src, size, dst, &out_len);
+                  ret = lzo1x_decompress_safe(
+                      src, size, dst, &out_len
+                  );
+
                   if (ret != LZO_E_OK || out_len != PAGE_SIZE)
                       ret = -EIO;
               }
 
               zs_unmap_object(dev->mem_pool, handle);
-              kunmap_atomic(dst);
+              kunmap(page);
 
               return ret;
           }
 
-          static int lite_zram_write_page(struct lite_zram_dev *dev,
-                                          struct page *page, u32 index)
+          static int lite_zram_write_page(
+              struct lite_zram_dev *dev,
+              struct page *page,
+              u32 index)
           {
-              void *src, *dst, *workmem, *cmem;
+              void *src, *dst, *workmem, *cmem, *tmp_buf;
               unsigned long handle, old_handle;
               size_t comp_len;
               int ret;
+
+              tmp_buf = kmalloc(PAGE_SIZE, GFP_NOIO);
+              if (!tmp_buf)
+                  return -ENOMEM;
+
+              src = kmap(page);
 
               preempt_disable();
 
               workmem = this_cpu_ptr(lz_workmem);
               dst = this_cpu_ptr(lz_dstmem);
 
-              src = kmap_atomic(page);
+              ret = lzo1x_1_compress(
+                  src, PAGE_SIZE, dst, &comp_len, workmem
+              );
 
-              ret = lzo1x_1_compress(src, PAGE_SIZE, dst,
-                                     &comp_len, workmem);
+              if (ret == LZO_E_OK) {
+                  if (comp_len >= PAGE_SIZE) {
+                      comp_len = PAGE_SIZE;
+                      memcpy(tmp_buf, src, PAGE_SIZE);
+                  } else {
+                      memcpy(tmp_buf, dst, comp_len);
+                  }
+              }
+
+              preempt_enable();
+              kunmap(page);
 
               if (ret != LZO_E_OK) {
-                  kunmap_atomic(src);
-                  preempt_enable();
+                  kfree(tmp_buf);
                   return -EIO;
               }
 
-              if (comp_len >= PAGE_SIZE) {
-                  comp_len = PAGE_SIZE;
-                  memcpy(dst, src, PAGE_SIZE);
-              }
-
-              kunmap_atomic(src);
-
-              handle = zs_malloc(dev->mem_pool, comp_len,
-                                 GFP_NOIO | __GFP_HIGHMEM);
+              handle = zs_malloc(
+                  dev->mem_pool,
+                  comp_len,
+                  GFP_NOIO | __GFP_HIGHMEM
+              );
 
               if (!handle) {
-                  preempt_enable();
+                  kfree(tmp_buf);
                   return -ENOMEM;
               }
 
-              cmem = zs_map_object(dev->mem_pool, handle, ZS_MM_WO);
-              memcpy(cmem, dst, comp_len);
-              zs_unmap_object(dev->mem_pool, handle);
+              cmem = zs_map_object(
+                  dev->mem_pool, handle, ZS_MM_WO
+              );
 
-              preempt_enable();
+              memcpy(cmem, tmp_buf, comp_len);
+
+              zs_unmap_object(dev->mem_pool, handle);
+              kfree(tmp_buf);
 
               spin_lock(&dev->lock);
+
               old_handle = dev->table[index].handle;
               dev->table[index].handle = handle;
               dev->table[index].size = comp_len;
+
               spin_unlock(&dev->lock);
 
               if (old_handle)
@@ -247,60 +331,92 @@ jobs:
               return 0;
           }
 
-          static void lite_zram_free_page(struct lite_zram_dev *dev,
-                                          u32 index)
+          static void lite_zram_free_page(
+              struct lite_zram_dev *dev,
+              u32 index)
           {
               unsigned long handle;
 
               spin_lock(&dev->lock);
+
               handle = dev->table[index].handle;
               dev->table[index].handle = 0;
               dev->table[index].size = 0;
+
               spin_unlock(&dev->lock);
 
               if (handle)
                   zs_free(dev->mem_pool, handle);
           }
 
-          static blk_qc_t lite_zram_make_request(struct request_queue *q,
-                                                 struct bio *bio)
+          static blk_qc_t lite_zram_make_request(
+              struct request_queue *q,
+              struct bio *bio)
           {
-              struct bio_vec bvec;
-              struct bvec_iter iter;
+              char *b = (char *)bio;
 
-              u32 index = bio->bi_iter.bi_sector >>
-                          (PAGE_SHIFT - LITE_ZRAM_SECTOR_SHIFT);
+              unsigned int opf =
+                  *(unsigned int *)(b + STK_BIO_OPF_OFF);
 
+              unsigned int op = opf & ((1 << 8) - 1);
+
+              sector_t sector =
+                  *(sector_t *)(b + STK_BIO_SECTOR_OFF);
+
+              unsigned int total_bytes =
+                  *(unsigned int *)(b + STK_BIO_SIZE_OFF);
+
+              unsigned int idx =
+                  *(unsigned int *)(b + STK_BIO_IDX_OFF);
+
+              struct stk_bio_vec *bvec =
+                  *(struct stk_bio_vec **)(b + STK_BIO_IOVEC_OFF);
+
+              u32 page_index =
+                  sector >> (PAGE_SHIFT - LITE_ZRAM_SECTOR_SHIFT);
+
+              unsigned int nr_pages = total_bytes >> PAGE_SHIFT;
+              unsigned int i;
               int err = 0;
 
-              if (bio_op(bio) == REQ_OP_DISCARD) {
-                  unsigned int nr_pages =
-                      bio->bi_iter.bi_size >> PAGE_SHIFT;
-
-                  while (nr_pages--) {
-                      if (index < zdev->num_pages)
-                          lite_zram_free_page(zdev, index++);
+              /* REQ_OP_DISCARD == 3 */
+              if (op == 3) {
+                  for (i = 0; i < nr_pages; i++) {
+                      if (page_index < zdev->num_pages)
+                          lite_zram_free_page(zdev, page_index++);
                   }
 
                   bio_endio(bio);
                   return BLK_QC_T_NONE;
               }
 
-              bio_for_each_segment(bvec, bio, iter) {
-                  if (index >= zdev->num_pages) {
+              if (!bvec) {
+                  bio_io_error(bio);
+                  return BLK_QC_T_NONE;
+              }
+
+              for (i = 0; i < nr_pages; i++) {
+                  struct page *pg = bvec[idx + i].bv_page;
+
+                  if (!pg || page_index >= zdev->num_pages) {
                       err = -EIO;
                       break;
                   }
 
-                  if (bio_data_dir(bio) == READ)
-                      err = lite_zram_read_page(zdev, bvec.bv_page, index);
+                  /* REQ_OP_READ == 0, REQ_OP_WRITE == 1 */
+                  if (op == 0)
+                      err = lite_zram_read_page(
+                          zdev, pg, page_index
+                      );
                   else
-                      err = lite_zram_write_page(zdev, bvec.bv_page, index);
+                      err = lite_zram_write_page(
+                          zdev, pg, page_index
+                      );
 
                   if (err)
                       break;
 
-                  index++;
+                  page_index++;
               }
 
               if (err)
@@ -324,7 +440,8 @@ jobs:
                   per_cpu(lz_workmem, cpu) =
                       vzalloc(LZO1X_1_MEM_COMPRESS);
 
-                  per_cpu(lz_dstmem, cpu) = vzalloc(PAGE_SIZE * 2);
+                  per_cpu(lz_dstmem, cpu) =
+                      vzalloc(PAGE_SIZE * 2);
 
                   if (!per_cpu(lz_workmem, cpu) ||
                       !per_cpu(lz_dstmem, cpu))
@@ -332,6 +449,7 @@ jobs:
               }
 
               zdev = kzalloc(sizeof(*zdev), GFP_KERNEL);
+
               if (!zdev)
                   goto out_free_cpu;
 
@@ -341,12 +459,14 @@ jobs:
                   (disksize_mb * 1024 * 1024) >> PAGE_SHIFT;
 
               zdev->table = vzalloc(
-                  zdev->num_pages * sizeof(struct lite_zram_entry));
+                  zdev->num_pages * sizeof(struct lite_zram_entry)
+              );
 
               if (!zdev->table)
                   goto out_free_dev;
 
               zdev->mem_pool = zs_create_pool("lite_zram");
+
               if (!zdev->mem_pool)
                   goto out_free_table;
 
@@ -358,61 +478,79 @@ jobs:
               }
 
               zdev->queue = blk_alloc_queue(GFP_KERNEL);
+
               if (!zdev->queue)
                   goto out_unreg_blk;
 
-              blk_queue_make_request(zdev->queue,
-                                     lite_zram_make_request);
+              blk_queue_make_request(
+                  zdev->queue, lite_zram_make_request
+              );
 
               blk_queue_logical_block_size(zdev->queue, PAGE_SIZE);
               blk_queue_physical_block_size(zdev->queue, PAGE_SIZE);
               blk_queue_max_discard_sectors(zdev->queue, UINT_MAX);
 
-              q_flags = (unsigned long *)
-                  ((char *)zdev->queue + STK_QUEUE_FLAGS_OFF);
+              q_flags = (unsigned long *)(
+                  (char *)zdev->queue + STK_QUEUE_FLAGS_OFF
+              );
 
               set_bit(QUEUE_FLAG_DISCARD, q_flags);
 
               zdev->disk = alloc_disk(1);
+
               if (!zdev->disk)
                   goto out_clean_queue;
 
               zdev->disk->major = major_num;
               zdev->disk->first_minor = 0;
 
-              *(const struct block_device_operations **)
-                  ((char *)zdev->disk + STK_GENDISK_FOPS_OFF) =
-                  &lite_zram_fops;
+              *(const struct block_device_operations **)(
+                  (char *)zdev->disk + STK_GENDISK_FOPS_OFF
+              ) = &lite_zram_fops;
 
-              *(struct request_queue **)
-                  ((char *)zdev->disk + STK_GENDISK_QUEUE_OFF) =
-                  zdev->queue;
+              *(struct request_queue **)(
+                  (char *)zdev->disk + STK_GENDISK_QUEUE_OFF
+              ) = zdev->queue;
 
-              *(void **)
-                  ((char *)zdev->disk + STK_GENDISK_PRIV_OFF) = zdev;
+              *(void **)(
+                  (char *)zdev->disk + STK_GENDISK_PRIV_OFF
+              ) = zdev;
 
-              snprintf(zdev->disk->disk_name, 32, "lite_zram0");
+              snprintf(
+                  zdev->disk->disk_name,
+                  32,
+                  "lite_zram0"
+              );
 
-              set_capacity(zdev->disk,
-                           zdev->num_pages * LITE_ZRAM_SECTORS_PER_PAGE);
+              set_capacity(
+                  zdev->disk,
+                  zdev->num_pages * LITE_ZRAM_SECTORS_PER_PAGE
+              );
 
               add_disk(zdev->disk);
 
-              pr_info("lite_zram: initialized %lu MB compressed RAM disk\n",
-                      disksize_mb);
+              pr_info(
+                  "lite_zram: initialized %lu MB compressed RAM disk\n",
+                  disksize_mb
+              );
 
               return 0;
 
           out_clean_queue:
               blk_cleanup_queue(zdev->queue);
+
           out_unreg_blk:
               unregister_blkdev(major_num, "lite_zram");
+
           out_destroy_pool:
               zs_destroy_pool(zdev->mem_pool);
+
           out_free_table:
               vfree(zdev->table);
+
           out_free_dev:
               kfree(zdev);
+
           out_free_cpu:
               for_each_possible_cpu(cpu) {
                   vfree(per_cpu(lz_workmem, cpu));
@@ -430,11 +568,15 @@ jobs:
               del_gendisk(zdev->disk);
               put_disk(zdev->disk);
               blk_cleanup_queue(zdev->queue);
+
               unregister_blkdev(major_num, "lite_zram");
 
               for (i = 0; i < zdev->num_pages; i++) {
                   if (zdev->table[i].handle)
-                      zs_free(zdev->mem_pool, zdev->table[i].handle);
+                      zs_free(
+                          zdev->mem_pool,
+                          zdev->table[i].handle
+                      );
               }
 
               zs_destroy_pool(zdev->mem_pool);
@@ -467,7 +609,8 @@ jobs:
 
           touch Module.symvers
 
-          make $MAKE_ARGS -j$(nproc) M="$PWD/../lite_zram_src" modules
+          make $MAKE_ARGS -j$(nproc) \
+            M="$PWD/../lite_zram_src" modules
 
       - name: 8. Inject Stock CRC into lite_zram.ko
         run: |
@@ -501,6 +644,7 @@ jobs:
 
                   for i in range(len(crc_data) // 4):
                       entry_addr = base_addr + i * 16
+
                       crc_val = struct.unpack(
                           "<I", crc_data[i*4:(i+1)*4]
                       )[0]
@@ -527,7 +671,9 @@ jobs:
               size = ver_sec["sh_size"]
 
               for pos in range(offset, offset + size, 64):
-                  old_crc = struct.unpack("<Q", ko_bytes[pos:pos+8])[0]
+                  old_crc = struct.unpack(
+                      "<Q", ko_bytes[pos:pos+8]
+                  )[0]
 
                   sym_name = ko_bytes[pos+8:pos+64].split(
                       b"\x00"
@@ -536,12 +682,15 @@ jobs:
                   if sym_name in stock_crcs:
                       new_crc = stock_crcs[sym_name]
 
-                      struct.pack_into("<Q", ko_bytes, pos, new_crc)
+                      struct.pack_into(
+                          "<Q", ko_bytes, pos, new_crc
+                      )
 
                       print(
                           f"Patched {sym_name}: "
                           f"{hex(old_crc)} -> {hex(new_crc)}"
                       )
+
                   elif sym_name:
                       print(f"WARNING - MISSING CRC: {sym_name}")
 
