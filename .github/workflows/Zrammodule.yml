@@ -1,16 +1,14 @@
-name: Build Stock-Matched zram.ko & Compression (MT6757CD)
+
+name: Build Stock-Matched lite_zram.ko (MT6757CD)
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'boot.img*'
-      - 'config.gz'
-      - '.config'
-      - '.github/workflows/build_zram_lzo.yml'
+      - '.github/workflows/build_lite_zram.yml'
 
 jobs:
-  build-modules:
+  build-lite-zram:
     runs-on: ubuntu-22.04
 
     steps:
@@ -23,28 +21,25 @@ jobs:
           sudo apt-get install -y bc bison build-essential ccache curl flex git \
             libelf-dev liblz4-tool libncurses5-dev libssl-dev lzop \
             python3 python3-pip binutils-aarch64-linux-gnu cpio abootimg
-          pip3 install vmlinux-to-elf capstone pyelftools
+          pip3 install vmlinux-to-elf pyelftools
 
-      - name: 3. Download Clang r353983c & GCC 4.9
+      - name: 3. Download Clang r353983c
         run: |
           mkdir -p toolchains/clang-r353983c
           curl -fL \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8901db697a294e418813287043562caa29b4614/clang-r353983c.tar.gz" \
             | tar -xz -C toolchains/clang-r353983c
 
-        
-      - name: 4. Unpack boot.img.gz & config.gz from Root
+      - name: 4. Unpack boot.img & config.gz
         run: |
           mkdir -p stock_extract
 
           if [ -f "config.gz" ]; then
-            echo "Found config.gz in repository root"
             gunzip -c config.gz > stock_extract/stock.config
           elif [ -f ".config" ]; then
-            echo "Found .config in repository root"
             cp .config stock_extract/stock.config
           else
-            echo "ERROR: config.gz (or .config) not found in repository root!"
+            echo "ERROR: config.gz or .config not found!"
             exit 1
           fi
 
@@ -53,47 +48,47 @@ jobs:
           elif [ -f "boot.img" ]; then
             cp boot.img stock_extract/boot.img
           else
-            echo "ERROR: boot.img.gz (or boot.img) not found in repository root!"
+            echo "ERROR: boot.img.gz or boot.img not found!"
             exit 1
           fi
 
           cd stock_extract
+
           python3 -c '
           import zlib
+
           data = open("boot.img", "rb").read()
           idx = data.find(b"\x1f\x8b\x08")
+
           if idx != -1:
               d = zlib.decompressobj(16 + zlib.MAX_WBITS)
               open("Image", "wb").write(d.decompress(data[idx:]))
-              print("Extracted GZIP Image from offset", hex(idx))
           else:
               idx = data.find(b"ARM\x64")
               if idx != -1:
                   open("Image", "wb").write(data[idx-0x38:])
-                  print("Extracted raw Image")
+              else:
+                  raise SystemExit("ERROR: Kernel Image not found")
           '
+
           vmlinux-to-elf Image vmlinux.elf
           cd ..
 
-      - name: 5. Clone MediaTek ALPS Q0 4.9.190 kernel source
+      - name: 5. Clone MediaTek 4.9.190 kernel source
         run: |
-          git clone --depth=1 -b c17s-aosp10 https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
+          git clone --depth=1 -b c17s-aosp10 \
+            https://github.com/Beright1976/android-kernel-lokmat-mt6765.git kernel
 
-      - name: 6. Apply config.gz, Fix yylloc & Inspect Stock Offsets
+      - name: 6. Configure kernel & create lite_zram module
         run: |
           cp stock_extract/stock.config kernel/.config
           cd kernel
 
-           # Вирівнюємо зміщення struct gendisk під стоковий boot.img (+8 байт перед fops: 904 -> 912, queue: 912 -> 920)
-          sed -i 's/const struct block_device_operations \*fops;/u64 mtk_vendor_pad;\n\tconst struct block_device_operations *fops;/g' include/linux/genhd.h
-          grep -n -C 3 "mtk_vendor_pad" include/linux/genhd.h
-          
-          # Фікс помилки multiple definition of 'yylloc' на Ubuntu 22.04
-          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.lex.c_shipped || true
-          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.l || true
+          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' \
+            scripts/dtc/dtc-lexer.lex.c_shipped || true
 
-          echo "=== STOCK ZRAM / ZSMALLOC / LZO SETTINGS ==="
-          grep -E "CONFIG_(ZRAM|ZSMALLOC|CRYPTO_LZO|LZO_COMPRESS|CRYPTO_LZ4|MODVERSIONS|LOCALVERSION)" .config || true
+          sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' \
+            scripts/dtc/dtc-lexer.l || true
 
           LOCALVER=$(python3 -c '
           import re
@@ -101,33 +96,368 @@ jobs:
           m = re.search(rb"Linux version 4\.9\.\d+([^\s\x00]*)", img)
           print(m.group(1).decode() if m else "")
           ')
-          echo "Detected LOCALVERSION: '$LOCALVER'"
 
           ./scripts/config --set-str LOCALVERSION "$LOCALVER"
           ./scripts/config --disable LOCALVERSION_AUTO
 
-          ./scripts/config --module CRYPTO_LZO
-          ./scripts/config --module LZO_COMPRESS
-          ./scripts/config --module LZO_DECOMPRESS
-          ./scripts/config --module ZRAM
-          ./scripts/config --enable ZRAM_WRITEBACK
+          mkdir -p ../lite_zram_src
 
-          python3 - << 'EOF'
-          import subprocess, re
-          disasm = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-d", "../stock_extract/vmlinux.elf"
-          ]).decode("utf-8", errors="ignore")
-
-          m = re.search(r"^[0-9a-f]+ <device_add_disk>:.*?(?=\n[0-9a-f]+ <|\Z)", disasm, re.M | re.S)
-          if m:
-              print("=== STOCK device_add_disk ===")
-              for line in m.group(0).splitlines()[:35]:
-                  print(line)
+          cat << 'EOF' > ../lite_zram_src/Makefile
+          obj-m += lite_zram.o
           EOF
 
-      - name: 7. Build Compression & zram.ko Modules
+          cat << 'EOF' > ../lite_zram_src/lite_zram.c
+          #include <linux/module.h>
+          #include <linux/kernel.h>
+          #include <linux/init.h>
+          #include <linux/blkdev.h>
+          #include <linux/bio.h>
+          #include <linux/vmalloc.h>
+          #include <linux/highmem.h>
+          #include <linux/lzo.h>
+          #include <linux/zsmalloc.h>
+          #include <linux/spinlock.h>
+
+          #define LITE_ZRAM_SECTOR_SHIFT 9
+          #define LITE_ZRAM_SECTOR_SIZE (1 << LITE_ZRAM_SECTOR_SHIFT)
+          #define LITE_ZRAM_SECTORS_PER_PAGE (PAGE_SIZE / LITE_ZRAM_SECTOR_SIZE)
+
+          /* Stock offsets MT6757CD 4.9.190 */
+          #define STK_GENDISK_FOPS_OFF  912
+          #define STK_GENDISK_QUEUE_OFF 920
+          #define STK_GENDISK_PRIV_OFF  928
+          #define STK_QUEUE_FLAGS_OFF   376
+
+          static unsigned long disksize_mb = 1536;
+          module_param(disksize_mb, ulong, 0444);
+          MODULE_PARM_DESC(disksize_mb, "Disk size in MB");
+
+          struct lite_zram_entry {
+              unsigned long handle;
+              unsigned int size;
+          };
+
+          struct lite_zram_dev {
+              struct gendisk *disk;
+              struct request_queue *queue;
+              struct zs_pool *mem_pool;
+              struct lite_zram_entry *table;
+              spinlock_t lock;
+              unsigned long num_pages;
+          };
+
+          static struct lite_zram_dev *zdev;
+          static int major_num;
+
+          static DEFINE_PER_CPU(void *, lz_workmem);
+          static DEFINE_PER_CPU(void *, lz_dstmem);
+
+          static int lite_zram_read_page(struct lite_zram_dev *dev,
+                                         struct page *page, u32 index)
+          {
+              unsigned long handle;
+              unsigned int size;
+              void *src, *dst;
+              size_t out_len = PAGE_SIZE;
+              int ret = 0;
+
+              spin_lock(&dev->lock);
+              handle = dev->table[index].handle;
+              size = dev->table[index].size;
+              spin_unlock(&dev->lock);
+
+              dst = kmap_atomic(page);
+
+              if (!handle) {
+                  memset(dst, 0, PAGE_SIZE);
+                  kunmap_atomic(dst);
+                  return 0;
+              }
+
+              src = zs_map_object(dev->mem_pool, handle, ZS_MM_RO);
+
+              if (size == PAGE_SIZE) {
+                  memcpy(dst, src, PAGE_SIZE);
+              } else {
+                  ret = lzo1x_decompress_safe(src, size, dst, &out_len);
+                  if (ret != LZO_E_OK || out_len != PAGE_SIZE)
+                      ret = -EIO;
+              }
+
+              zs_unmap_object(dev->mem_pool, handle);
+              kunmap_atomic(dst);
+
+              return ret;
+          }
+
+          static int lite_zram_write_page(struct lite_zram_dev *dev,
+                                          struct page *page, u32 index)
+          {
+              void *src, *dst, *workmem, *cmem;
+              unsigned long handle, old_handle;
+              size_t comp_len;
+              int ret;
+
+              preempt_disable();
+
+              workmem = this_cpu_ptr(lz_workmem);
+              dst = this_cpu_ptr(lz_dstmem);
+
+              src = kmap_atomic(page);
+
+              ret = lzo1x_1_compress(src, PAGE_SIZE, dst,
+                                     &comp_len, workmem);
+
+              if (ret != LZO_E_OK) {
+                  kunmap_atomic(src);
+                  preempt_enable();
+                  return -EIO;
+              }
+
+              if (comp_len >= PAGE_SIZE) {
+                  comp_len = PAGE_SIZE;
+                  memcpy(dst, src, PAGE_SIZE);
+              }
+
+              kunmap_atomic(src);
+
+              handle = zs_malloc(dev->mem_pool, comp_len,
+                                 GFP_NOIO | __GFP_HIGHMEM);
+
+              if (!handle) {
+                  preempt_enable();
+                  return -ENOMEM;
+              }
+
+              cmem = zs_map_object(dev->mem_pool, handle, ZS_MM_WO);
+              memcpy(cmem, dst, comp_len);
+              zs_unmap_object(dev->mem_pool, handle);
+
+              preempt_enable();
+
+              spin_lock(&dev->lock);
+              old_handle = dev->table[index].handle;
+              dev->table[index].handle = handle;
+              dev->table[index].size = comp_len;
+              spin_unlock(&dev->lock);
+
+              if (old_handle)
+                  zs_free(dev->mem_pool, old_handle);
+
+              return 0;
+          }
+
+          static void lite_zram_free_page(struct lite_zram_dev *dev,
+                                          u32 index)
+          {
+              unsigned long handle;
+
+              spin_lock(&dev->lock);
+              handle = dev->table[index].handle;
+              dev->table[index].handle = 0;
+              dev->table[index].size = 0;
+              spin_unlock(&dev->lock);
+
+              if (handle)
+                  zs_free(dev->mem_pool, handle);
+          }
+
+          static blk_qc_t lite_zram_make_request(struct request_queue *q,
+                                                 struct bio *bio)
+          {
+              struct bio_vec bvec;
+              struct bvec_iter iter;
+
+              u32 index = bio->bi_iter.bi_sector >>
+                          (PAGE_SHIFT - LITE_ZRAM_SECTOR_SHIFT);
+
+              int err = 0;
+
+              if (bio_op(bio) == REQ_OP_DISCARD) {
+                  unsigned int nr_pages =
+                      bio->bi_iter.bi_size >> PAGE_SHIFT;
+
+                  while (nr_pages--) {
+                      if (index < zdev->num_pages)
+                          lite_zram_free_page(zdev, index++);
+                  }
+
+                  bio_endio(bio);
+                  return BLK_QC_T_NONE;
+              }
+
+              bio_for_each_segment(bvec, bio, iter) {
+                  if (index >= zdev->num_pages) {
+                      err = -EIO;
+                      break;
+                  }
+
+                  if (bio_data_dir(bio) == READ)
+                      err = lite_zram_read_page(zdev, bvec.bv_page, index);
+                  else
+                      err = lite_zram_write_page(zdev, bvec.bv_page, index);
+
+                  if (err)
+                      break;
+
+                  index++;
+              }
+
+              if (err)
+                  bio_io_error(bio);
+              else
+                  bio_endio(bio);
+
+              return BLK_QC_T_NONE;
+          }
+
+          static const struct block_device_operations lite_zram_fops = {
+              .owner = THIS_MODULE,
+          };
+
+          static int __init lite_zram_init(void)
+          {
+              int cpu, ret = -ENOMEM;
+              unsigned long *q_flags;
+
+              for_each_possible_cpu(cpu) {
+                  per_cpu(lz_workmem, cpu) =
+                      vzalloc(LZO1X_1_MEM_COMPRESS);
+
+                  per_cpu(lz_dstmem, cpu) = vzalloc(PAGE_SIZE * 2);
+
+                  if (!per_cpu(lz_workmem, cpu) ||
+                      !per_cpu(lz_dstmem, cpu))
+                      goto out_free_cpu;
+              }
+
+              zdev = kzalloc(sizeof(*zdev), GFP_KERNEL);
+              if (!zdev)
+                  goto out_free_cpu;
+
+              spin_lock_init(&zdev->lock);
+
+              zdev->num_pages =
+                  (disksize_mb * 1024 * 1024) >> PAGE_SHIFT;
+
+              zdev->table = vzalloc(
+                  zdev->num_pages * sizeof(struct lite_zram_entry));
+
+              if (!zdev->table)
+                  goto out_free_dev;
+
+              zdev->mem_pool = zs_create_pool("lite_zram");
+              if (!zdev->mem_pool)
+                  goto out_free_table;
+
+              major_num = register_blkdev(0, "lite_zram");
+
+              if (major_num <= 0) {
+                  ret = major_num;
+                  goto out_destroy_pool;
+              }
+
+              zdev->queue = blk_alloc_queue(GFP_KERNEL);
+              if (!zdev->queue)
+                  goto out_unreg_blk;
+
+              blk_queue_make_request(zdev->queue,
+                                     lite_zram_make_request);
+
+              blk_queue_logical_block_size(zdev->queue, PAGE_SIZE);
+              blk_queue_physical_block_size(zdev->queue, PAGE_SIZE);
+              blk_queue_max_discard_sectors(zdev->queue, UINT_MAX);
+
+              q_flags = (unsigned long *)
+                  ((char *)zdev->queue + STK_QUEUE_FLAGS_OFF);
+
+              set_bit(QUEUE_FLAG_DISCARD, q_flags);
+
+              zdev->disk = alloc_disk(1);
+              if (!zdev->disk)
+                  goto out_clean_queue;
+
+              zdev->disk->major = major_num;
+              zdev->disk->first_minor = 0;
+
+              *(const struct block_device_operations **)
+                  ((char *)zdev->disk + STK_GENDISK_FOPS_OFF) =
+                  &lite_zram_fops;
+
+              *(struct request_queue **)
+                  ((char *)zdev->disk + STK_GENDISK_QUEUE_OFF) =
+                  zdev->queue;
+
+              *(void **)
+                  ((char *)zdev->disk + STK_GENDISK_PRIV_OFF) = zdev;
+
+              snprintf(zdev->disk->disk_name, 32, "lite_zram0");
+
+              set_capacity(zdev->disk,
+                           zdev->num_pages * LITE_ZRAM_SECTORS_PER_PAGE);
+
+              add_disk(zdev->disk);
+
+              pr_info("lite_zram: initialized %lu MB compressed RAM disk\n",
+                      disksize_mb);
+
+              return 0;
+
+          out_clean_queue:
+              blk_cleanup_queue(zdev->queue);
+          out_unreg_blk:
+              unregister_blkdev(major_num, "lite_zram");
+          out_destroy_pool:
+              zs_destroy_pool(zdev->mem_pool);
+          out_free_table:
+              vfree(zdev->table);
+          out_free_dev:
+              kfree(zdev);
+          out_free_cpu:
+              for_each_possible_cpu(cpu) {
+                  vfree(per_cpu(lz_workmem, cpu));
+                  vfree(per_cpu(lz_dstmem, cpu));
+              }
+
+              return ret;
+          }
+
+          static void __exit lite_zram_exit(void)
+          {
+              unsigned long i;
+              int cpu;
+
+              del_gendisk(zdev->disk);
+              put_disk(zdev->disk);
+              blk_cleanup_queue(zdev->queue);
+              unregister_blkdev(major_num, "lite_zram");
+
+              for (i = 0; i < zdev->num_pages; i++) {
+                  if (zdev->table[i].handle)
+                      zs_free(zdev->mem_pool, zdev->table[i].handle);
+              }
+
+              zs_destroy_pool(zdev->mem_pool);
+              vfree(zdev->table);
+              kfree(zdev);
+
+              for_each_possible_cpu(cpu) {
+                  vfree(per_cpu(lz_workmem, cpu));
+                  vfree(per_cpu(lz_dstmem, cpu));
+              }
+          }
+
+          module_init(lite_zram_init);
+          module_exit(lite_zram_exit);
+
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("Stock-offset matched lightweight ZRAM");
+          EOF
+
+      - name: 7. Build lite_zram.ko
         run: |
           export PATH="$PWD/toolchains/clang-r353983c/bin:$PATH"
+
           cd kernel
 
           MAKE_ARGS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang CLANG_TRIPLE=aarch64-linux-gnu- HOSTCFLAGS=-fcommon"
@@ -135,18 +465,14 @@ jobs:
           make $MAKE_ARGS olddefconfig
           make $MAKE_ARGS -j$(nproc) prepare scripts
 
-          # Створюємо порожній Module.symvers, щоб modpost згенерував секцію __versions
           touch Module.symvers
 
-          # Збираємо модулі через M=... modules (з проходженням MODPOST)
-          make $MAKE_ARGS -j$(nproc) M=lib/lzo modules || true
-          make $MAKE_ARGS -j$(nproc) M=crypto modules || true
-          make $MAKE_ARGS -j$(nproc) M=drivers/block/zram modules
+          make $MAKE_ARGS -j$(nproc) M="$PWD/../lite_zram_src" modules
 
-      - name: 8. Inject Stock CRC (CONFIG_MODVERSIONS=y) into Compiled .ko
+      - name: 8. Inject Stock CRC into lite_zram.ko
         run: |
           python3 - << 'EOF'
-          import struct, glob
+          import struct
           from elftools.elf.elffile import ELFFile
 
           elf_path = "stock_extract/vmlinux.elf"
@@ -156,93 +482,75 @@ jobs:
               elf = ELFFile(f)
               symtab = elf.get_section_by_name(".symtab")
               addr_to_name = {}
+
               if symtab:
                   for sym in symtab.iter_symbols():
-                      if sym.name.startswith("__ksymtab_"):
-                          clean_name = sym.name.replace("__ksymtab_", "")
-                          addr_to_name[sym["st_value"]] = clean_name
+                      if sym.name.startswith("_ksymtab"):
+                          addr_to_name[sym["st_value"]] = \
+                              sym.name.replace("_ksymtab", "")
 
               def parse_crc_table(sym_name, crc_name):
                   sym_sec = elf.get_section_by_name(sym_name)
                   crc_sec = elf.get_section_by_name(crc_name)
+
                   if not sym_sec or not crc_sec:
                       return
+
                   crc_data = crc_sec.data()
                   base_addr = sym_sec["sh_addr"]
-                  count = len(crc_data) // 4
-                  for i in range(count):
+
+                  for i in range(len(crc_data) // 4):
                       entry_addr = base_addr + i * 16
-                      crc_val = struct.unpack("<I", crc_data[i*4:(i+1)*4])[0]
+                      crc_val = struct.unpack(
+                          "<I", crc_data[i*4:(i+1)*4]
+                      )[0]
+
                       if entry_addr in addr_to_name:
                           stock_crcs[addr_to_name[entry_addr]] = crc_val
 
               parse_crc_table("__ksymtab", "__kcrctab")
               parse_crc_table("__ksymtab_gpl", "__kcrctab_gpl")
 
-          print(f"Extracted {len(stock_crcs)} stock symbol CRCs!")
+          ko_path = "lite_zram_src/lite_zram.ko"
 
-          def patch_ko_crc(ko_path):
-              with open(ko_path, "rb") as f:
-                  ko_bytes = bytearray(f.read())
-              with open(ko_path, "rb") as f:
-                  elf = ELFFile(f)
-                  ver_sec = elf.get_section_by_name("__versions")
-                  if not ver_sec:
-                      return
-                  offset = ver_sec["sh_offset"]
-                  size = ver_sec["sh_size"]
+          with open(ko_path, "rb") as f:
+              ko_bytes = bytearray(f.read())
+
+          with open(ko_path, "rb") as f:
+              elf = ELFFile(f)
+              ver_sec = elf.get_section_by_name("__versions")
+
+              if ver_sec is None:
+                  raise SystemExit("ERROR: __versions section not found")
+
+              offset = ver_sec["sh_offset"]
+              size = ver_sec["sh_size"]
 
               for pos in range(offset, offset + size, 64):
                   old_crc = struct.unpack("<Q", ko_bytes[pos:pos+8])[0]
-                  sym_name = ko_bytes[pos+8:pos+64].split(b"\x00")[0].decode("utf-8", errors="ignore")
+
+                  sym_name = ko_bytes[pos+8:pos+64].split(
+                      b"\x00"
+                  )[0].decode("utf-8", errors="ignore")
+
                   if sym_name in stock_crcs:
                       new_crc = stock_crcs[sym_name]
+
                       struct.pack_into("<Q", ko_bytes, pos, new_crc)
-                      print(f"[{ko_path}] Patched {sym_name}: {hex(old_crc)} -> {hex(new_crc)}")
+
+                      print(
+                          f"Patched {sym_name}: "
+                          f"{hex(old_crc)} -> {hex(new_crc)}"
+                      )
                   elif sym_name:
-                      print(f"[{ko_path}] MISSING CRC: {sym_name}")
+                      print(f"WARNING - MISSING CRC: {sym_name}")
 
-              with open(ko_path, "wb") as f:
-                  f.write(ko_bytes)
-
-          for ko in glob.glob("kernel/**/*.ko", recursive=True):
-              patch_ko_crc(ko)
+          with open(ko_path, "wb") as f:
+              f.write(ko_bytes)
           EOF
 
-      - name: 9. Compare Stock vs Compiled Offsets (All b* & disk functions)
-        run: |
-          mkdir -p out_modules
-          find kernel/crypto kernel/lib/lzo kernel/drivers/block/zram -name "*.ko" -exec cp {} out_modules/ \; 2>/dev/null || true
-
-          python3 - << 'EOF'
-          import subprocess, re
-
-          stock_disasm = subprocess.check_output([
-              "aarch64-linux-gnu-objdump", "-d", "stock_extract/vmlinux.elf"
-          ]).decode("utf-8", errors="ignore")
-
-          def show_stock_func(name, max_lines=75):
-              m = re.search(rf"^[0-9a-f]+ <{name}>:.*?(?=\n[0-9a-f]+ <|\Z)", stock_disasm, re.M | re.S)
-              print(f"\n==================== STOCK {name} ====================")
-              if m:
-                  print("\n".join(m.group(0).splitlines()[:max_lines]))
-              else:
-                  print("NOT FOUND")
-
-          # Функції ініціалізації та реєстрації черги/диска (включно з b*)
-          show_stock_func("blk_alloc_queue_node", 70)
-          show_stock_func("bdi_register_owner", 50)
-          show_stock_func("bdi_register", 60)
-          show_stock_func("blk_register_queue", 75)
-          show_stock_func("device_add_disk", 115)
-          EOF
-
-          echo "==================== COMPILED zram_add ===================="
-          aarch64-linux-gnu-objdump -d out_modules/zram.ko | grep -A 130 "<zram_add>:" || true
-
-      - name: 10. Upload Artifacts
+      - name: 9. Upload lite_zram.ko
         uses: actions/upload-artifact@v4
         with:
-          name: zram-lzo-helio-p25
-          path: out_modules/*.ko
-          
+          name: lite-zram-mt6757cd
+          path: lite_zram_src/lite_zram.ko
