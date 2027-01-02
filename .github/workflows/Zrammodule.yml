@@ -205,16 +205,33 @@ jobs:
               patch_ko_crc(ko)
           EOF
 
-      - name: 9. Verify Offsets & Package Artifacts
+      - name: 9. Compare Stock vs Compiled Offsets (No-Reboot Check)
         run: |
           mkdir -p out_modules
           find kernel/crypto kernel/lib/lzo kernel/drivers/block/zram -name "*.ko" -exec cp {} out_modules/ \; 2>/dev/null || true
 
-          echo "=== COMPILED MODULES ==="
-          ls -lh out_modules/
+          python3 - << 'EOF'
+          import subprocess, re
 
-          echo "=== DISASM COMPILED zram_add ==="
-          aarch64-linux-gnu-objdump -d out_modules/zram.ko | grep -A 50 "<zram_add>:" || true
+          stock_disasm = subprocess.check_output([
+              "aarch64-linux-gnu-objdump", "-d", "stock_extract/vmlinux.elf"
+          ]).decode("utf-8", errors="ignore")
+
+          def show_stock_func(name, max_lines=90):
+              m = re.search(rf"^[0-9a-f]+ <{name}>:.*?(?=\n[0-9a-f]+ <|\Z)", stock_disasm, re.M | re.S)
+              print(f"\n==================== STOCK {name} ====================")
+              if m:
+                  print("\n".join(m.group(0).splitlines()[:max_lines]))
+              else:
+                  print("NOT FOUND")
+
+          show_stock_func("device_add_disk", 110)
+          show_stock_func("blk_cleanup_queue", 50)
+          show_stock_func("blk_queue_make_request", 45)
+          EOF
+
+          echo "==================== COMPILED zram_add ===================="
+          aarch64-linux-gnu-objdump -d out_modules/zram.ko | grep -A 130 "<zram_add>:" || true
 
       - name: 10. Upload Artifacts
         uses: actions/upload-artifact@v4
