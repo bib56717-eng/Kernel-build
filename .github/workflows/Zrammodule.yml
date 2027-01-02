@@ -84,6 +84,10 @@ jobs:
           cp stock_extract/stock.config kernel/.config
           cd kernel
 
+           # Вирівнюємо зміщення struct gendisk під стоковий boot.img (+8 байт перед fops: 904 -> 912, queue: 912 -> 920)
+          sed -i 's/const struct block_device_operations \*fops;/u64 mtk_vendor_pad;\n\tconst struct block_device_operations *fops;/g' include/linux/genhd.h
+          grep -n -C 3 "mtk_vendor_pad" include/linux/genhd.h
+          
           # Фікс помилки multiple definition of 'yylloc' на Ubuntu 22.04
           sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.lex.c_shipped || true
           sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/g' scripts/dtc/dtc-lexer.l || true
@@ -205,7 +209,7 @@ jobs:
               patch_ko_crc(ko)
           EOF
 
-      - name: 9. Compare Stock vs Compiled Offsets (No-Reboot Check)
+      - name: 9. Compare Stock vs Compiled Offsets (All b* & disk functions)
         run: |
           mkdir -p out_modules
           find kernel/crypto kernel/lib/lzo kernel/drivers/block/zram -name "*.ko" -exec cp {} out_modules/ \; 2>/dev/null || true
@@ -217,7 +221,7 @@ jobs:
               "aarch64-linux-gnu-objdump", "-d", "stock_extract/vmlinux.elf"
           ]).decode("utf-8", errors="ignore")
 
-          def show_stock_func(name, max_lines=90):
+          def show_stock_func(name, max_lines=75):
               m = re.search(rf"^[0-9a-f]+ <{name}>:.*?(?=\n[0-9a-f]+ <|\Z)", stock_disasm, re.M | re.S)
               print(f"\n==================== STOCK {name} ====================")
               if m:
@@ -225,9 +229,12 @@ jobs:
               else:
                   print("NOT FOUND")
 
-          show_stock_func("device_add_disk", 110)
-          show_stock_func("blk_cleanup_queue", 50)
-          show_stock_func("blk_queue_make_request", 45)
+          # Функції ініціалізації та реєстрації черги/диска (включно з b*)
+          show_stock_func("blk_alloc_queue_node", 70)
+          show_stock_func("bdi_register_owner", 50)
+          show_stock_func("bdi_register", 60)
+          show_stock_func("blk_register_queue", 75)
+          show_stock_func("device_add_disk", 115)
           EOF
 
           echo "==================== COMPILED zram_add ===================="
