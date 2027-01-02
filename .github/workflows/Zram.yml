@@ -1,51 +1,187 @@
-name: Dump Offsets from Built zram.ko
+
+name: Analyze zram.ko ABI and Kernel Compatibility
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'zram.ko'
-      - '.github/workflows/dump_zram_module.yml'
+      - '.github/workflows/analyze_zram.yml'
+
+permissions:
+  contents: read
 
 jobs:
-  dump-zram-ko:
-    runs-on: ubuntu-latest
+  analyze:
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ARM64 binutils
+      - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils-aarch64-linux-gnu
+          sudo apt-get install -y \
+            binutils-aarch64-linux-gnu \
+            binutils \
+            llvm \
+            file \
+            kmod \
+            python3
 
-      - name: Disassemble all functions in zram.ko
+      - name: Check zram.ko
         run: |
-          ZRAM_PATH=$(find . -name "zram.ko" | head -n 1)
-          if [ -z "$ZRAM_PATH" ]; then
-            echo "ERROR: zram.ko not found!"
+          set -e
+
+          if [ ! -f zram.ko ]; then
+            echo "ERROR: zram.ko not found in repository root"
             exit 1
           fi
-          echo "Inspecting: $ZRAM_PATH"
-          mkdir -p zram_disasm
 
-          aarch64-linux-gnu-nm -n "$ZRAM_PATH" > zram_disasm/zram_symbols.txt
-          aarch64-linux-gnu-objdump -d "$ZRAM_PATH" > zram_disasm/zram_full.asm
+          mkdir -p analysis
 
-          python3 - << 'EOF'
+          cp zram.ko analysis/zram.ko
+
+          file zram.ko | tee analysis/file.txt
+          sha256sum zram.ko | tee analysis/sha256.txt
+          stat zram.ko > analysis/stat.txt
+
+      - name: ELF header and sections
+        run: |
+          aarch64-linux-gnu-readelf -h zram.ko \
+            > analysis/elf_header.txt
+
+          aarch64-linux-gnu-readelf -SW zram.ko \
+            > analysis/sections.txt
+
+          aarch64-linux-gnu-readelf -lW zram.ko \
+            > analysis/program_headers.txt
+
+      - name: Symbols and dependencies
+        run: |
+          aarch64-linux-gnu-nm -an zram.ko \
+            > analysis/symbols.txt 2>&1 || true
+
+          aarch64-linux-gnu-nm -u zram.ko \
+            > analysis/undefined_symbols.txt 2>&1 || true
+
+          aarch64-linux-gnu-readelf -Ws zram.ko \
+            > analysis/symbol_table.txt 2>&1 || true
+
+          modinfo zram.ko \
+            > analysis/modinfo.txt 2>&1 || true
+
+      - name: Relocations and symbol versions
+        run: |
+          aarch64-linux-gnu-readelf -rW zram.ko \
+            > analysis/relocations.txt 2>&1 || true
+
+          aarch64-linux-gnu-readelf -x __versions zram.ko \
+            > analysis/versions_hex.txt 2>&1 || true
+
+          aarch64-linux-gnu-readelf -x __ksymtab zram.ko \
+            > analysis/ksymtab_hex.txt 2>&1 || true
+
+          aarch64-linux-gnu-readelf -x __kcrctab zram.ko \
+            > analysis/kcrctab_hex.txt 2>&1 || true
+
+          aarch64-linux-gnu-readelf -p .modinfo zram.ko \
+            > analysis/modinfo_strings.txt 2>&1 || true
+
+      - name: Full ARM64 disassembly
+        run: |
+          aarch64-linux-gnu-objdump -drwC zram.ko \
+            > analysis/disassembly.txt
+
+          aarch64-linux-gnu-objdump -t zram.ko \
+            > analysis/object_symbols.txt
+
+      - name: Extract zram_add disassembly
+        run: |
+          aarch64-linux-gnu-objdump \
+            -drwC \
+            --disassemble=zram_add \
+            zram.ko \
+            > analysis/zram_add.txt
+
+          python3 <<'PY'
           import re
-          asm = open("zram_disasm/zram_full.asm").read()
-          funcs = re.findall(r"([0-9a-f]+ <([^>]+)>:.*?)(?=\n[0-9a-f]+ <|\Z)", asm, re.S)
-          for body, name in funcs:
-              open(f"zram_disasm/{name}.asm", "w").write(body)
-              if name in ["zram_add", "zram_init", "zram_make_request", "disksize_store", "init_module"]:
-                  print(f"\n==================== {name} ====================")
-                  print(body)
-          EOF
 
-      - name: Upload zram.ko disassembly
+          source = "analysis/zram_add.txt"
+          output = "analysis/zram_add_around_260.txt"
+
+          with open(source, errors="replace") as f:
+              lines = f.readlines()
+
+          result = []
+          for line in lines:
+              match = re.match(r"^\s*([0-9a-fA-F]+):", line)
+
+              if match:
+                  address = int(match.group(1), 16)
+
+                  if 0x220 <= address <= 0x2A0:
+                      result.append(line)
+
+          with open(output, "w") as f:
+              f.writelines(result)
+
+          if result:
+              print("Found instructions around zram_add+0x260")
+          else:
+              print("WARNING: No instructions found in expected range.")
+              print("Check zram_add.txt for actual function addresses.")
+          PY
+
+      - name: Analyze ZRAM-related symbols
+        run: |
+          grep -iE \
+            'zram|zsmalloc|lzo|crypto|blk_|disk|queue|bdi|device_add|register' \
+            analysis/symbols.txt \
+            > analysis/zram_related_symbols.txt || true
+
+          grep -iE \
+            'zram|zsmalloc|lzo|crypto|blk_|disk|queue|bdi|device_add|register' \
+            analysis/undefined_symbols.txt \
+            > analysis/zram_related_undefined.txt || true
+
+          grep -iE \
+            'zram|zsmalloc|lzo|crypto|blk_|disk|queue|bdi|device_add|register' \
+            analysis/relocations.txt \
+            > analysis/zram_related_relocations.txt || true
+
+      - name: Create summary
+        run: |
+          {
+            echo "# ZRAM module analysis"
+            echo
+            echo "## Module"
+            cat analysis/file.txt
+            cat analysis/sha256.txt
+            echo
+            echo "## ELF header"
+            cat analysis/elf_header.txt
+            echo
+            echo "## Undefined symbols"
+            cat analysis/undefined_symbols.txt
+            echo
+            echo "## ZRAM-related undefined symbols"
+            cat analysis/zram_related_undefined.txt
+            echo
+            echo "## zram_add around offset 0x260"
+            cat analysis/zram_add_around_260.txt
+            echo
+            echo "## Module information"
+            cat analysis/modinfo.txt
+          } > analysis/SUMMARY.md
+
+          cat analysis/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload complete analysis
         uses: actions/upload-artifact@v4
         with:
-          name: zram-ko-all-funcs
-          path: zram_disasm/
+          name: zram-kernel-analysis
+          path: analysis/
+          if-no-files-found: error
+          retention-days: 14
